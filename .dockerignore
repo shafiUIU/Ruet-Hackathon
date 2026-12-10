@@ -1,0 +1,14 @@
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+.pytest_cache
+__pycache__
+*.pyc
+tests
+tools
+README.md
+render.yaml
+requirements-dev.txt
+pytest.ini

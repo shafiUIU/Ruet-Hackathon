@@ -1,0 +1,295 @@
+"""Strict JSON parsing and event schema validation (Problem Statement §7 & §8.4).
+
+Every invalid request maps to the exact HTTP status and {"error": "<CODE>"}
+specified in §8.4 without touching session state or taking a seq's turn.
+"""
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+import json
+import re
+from typing import Any
+
+from app.keywords import (
+    AGE_BANDS,
+    DECISIONS,
+    ENTRY_MODES,
+    EVENT_TYPES,
+    RAILS,
+    REASONS,
+    SEGMENTS,
+    VERDICTS,
+)
+
+DHAKA_TZ = timezone(timedelta(hours=6))
+
+_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[+-]\d{2}:\d{2}|Z)$")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+_EVENT_TYPE_SET = frozenset(EVENT_TYPES)
+_RAIL_SET = frozenset(RAILS)
+_SEGMENT_SET = frozenset(SEGMENTS)
+_AGE_BAND_SET = frozenset(AGE_BANDS)
+_ENTRY_MODE_SET = frozenset(ENTRY_MODES)
+_VERDICT_SET = frozenset(VERDICTS)
+_DECISION_SET = frozenset(DECISIONS)
+_REASON_SET = frozenset(REASONS)
+
+
+class ApiError(Exception):
+    def __init__(self, status_code: int, code: str) -> None:
+        self.status_code = status_code
+        self.code = code
+        super().__init__(f"{status_code} {code}")
+
+
+def parse_json_object(raw: bytes) -> dict[str, Any]:
+    """Parse raw bytes as a JSON object; reject non-finite numbers and non-objects."""
+    def _reject_constant(_val: str) -> Any:
+        raise ValueError("Non-finite JSON constant")
+
+    try:
+        text = raw.decode("utf-8")
+        data = json.loads(text, parse_constant=_reject_constant)
+    except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
+        raise ApiError(400, "MALFORMED_JSON") from None
+
+    if not isinstance(data, dict):
+        raise ApiError(400, "MALFORMED_JSON")
+    return data
+
+
+def parse_timestamp(value: Any) -> datetime:
+    if not isinstance(value, str) or not _TS_RE.match(value):
+        raise ApiError(400, "INVALID_FIELD")
+    try:
+        iso = value[:-1] + "+00:00" if value.endswith("Z") else value
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        raise ApiError(400, "INVALID_FIELD") from None
+    return dt.astimezone(DHAKA_TZ)
+
+
+def parse_date(value: Any) -> date:
+    if not isinstance(value, str) or not _DATE_RE.match(value):
+        raise ApiError(400, "INVALID_FIELD")
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise ApiError(400, "INVALID_FIELD") from None
+
+
+def _req(obj: dict[str, Any], key: str) -> Any:
+    if key not in obj or obj[key] is None:
+        raise ApiError(400, "MISSING_FIELD")
+    return obj[key]
+
+
+def _req_str(obj: dict[str, Any], key: str, *, non_empty: bool = False) -> str:
+    val = _req(obj, key)
+    if not isinstance(val, str):
+        raise ApiError(400, "INVALID_FIELD")
+    if non_empty and not val:
+        raise ApiError(400, "INVALID_FIELD")
+    return val
+
+
+def _req_enum(obj: dict[str, Any], key: str, allowed: frozenset[str]) -> str:
+    val = _req_str(obj, key)
+    if val not in allowed:
+        raise ApiError(400, "INVALID_FIELD")
+    return val
+
+
+def _req_int(obj: dict[str, Any], key: str, *, min_val: int | None = None) -> int:
+    val = _req(obj, key)
+    if type(val) is not int:
+        raise ApiError(400, "INVALID_FIELD")
+    if min_val is not None and val < min_val:
+        raise ApiError(400, "INVALID_FIELD")
+    return val
+
+
+def _req_bool(obj: dict[str, Any], key: str) -> bool:
+    val = _req(obj, key)
+    if type(val) is not bool:
+        raise ApiError(400, "INVALID_FIELD")
+    return val
+
+
+def _req_dict(obj: dict[str, Any], key: str) -> dict[str, Any]:
+    val = _req(obj, key)
+    if not isinstance(val, dict):
+        raise ApiError(400, "INVALID_FIELD")
+    return val
+
+
+def _opt_memo(obj: dict[str, Any]) -> None:
+    if "memo" in obj and obj["memo"] is not None:
+        if not isinstance(obj["memo"], str):
+            raise ApiError(400, "INVALID_FIELD")
+
+
+def _validate_customer(obj: dict[str, Any]) -> None:
+    c = _req_dict(obj, "customer")
+    _req_str(c, "id", non_empty=True)
+    _req_enum(c, "segment", _SEGMENT_SET)
+    _req_enum(c, "age_band", _AGE_BAND_SET)
+    _req_int(c, "account_age_days", min_val=0)
+    _req_int(c, "last_active_days", min_val=0)
+    _req_int(c, "avg_monthly_out", min_val=0)
+    _req_str(c, "home_geo", non_empty=True)
+
+
+def _validate_counterparty(obj: dict[str, Any]) -> None:
+    cp = _req_dict(obj, "counterparty")
+    _req_str(cp, "account_id", non_empty=True)
+    _req_str(cp, "bank")
+    _req_str(cp, "name")
+    # §7.6: first_seen may be null, but the key itself is required.
+    if "first_seen" not in cp:
+        raise ApiError(400, "MISSING_FIELD")
+    if cp["first_seen"] is not None:
+        parse_date(cp["first_seen"])
+
+
+def _validate_beneficiary(obj: dict[str, Any]) -> None:
+    b = _req_dict(obj, "beneficiary")
+    _req_str(b, "account_id", non_empty=True)
+    _req_str(b, "bank")
+    _req_str(b, "name")
+
+
+def _validate_merchant(obj: dict[str, Any]) -> None:
+    m = _req_dict(obj, "merchant")
+    _req_str(m, "id", non_empty=True)
+    _req_str(m, "category")
+    _req_str(m, "country")
+
+
+def _validate_ruleset(rules_obj: Any) -> None:
+    if not isinstance(rules_obj, dict):
+        raise ApiError(400, "INVALID_FIELD")
+    _req_str(rules_obj, "version")
+    default = _req_dict(rules_obj, "default")
+    _req_enum(default, "decision", _DECISION_SET)
+    _req_enum(default, "reason", _REASON_SET)
+    rules = _req(rules_obj, "rules")
+    if not isinstance(rules, list):
+        raise ApiError(400, "INVALID_FIELD")
+    for r in rules:
+        if not isinstance(r, dict):
+            raise ApiError(400, "INVALID_FIELD")
+        _req_str(r, "id", non_empty=True)
+        _req_int(r, "priority")
+        _req_bool(r, "enabled")
+        _req_str(r, "text")
+
+
+def _validate_config(obj: dict[str, Any]) -> None:
+    cfg = _req_dict(obj, "config")
+    parse_timestamp(_req(cfg, "night_start"))
+    parse_timestamp(_req(cfg, "night_end"))
+    _req_int(cfg, "hold_capacity_per_hour", min_val=0)
+    _req_int(cfg, "gap_timeout_ms", min_val=0)
+    accounts = _req(cfg, "accounts")
+    if not isinstance(accounts, list):
+        raise ApiError(400, "INVALID_FIELD")
+    for acc in accounts:
+        if not isinstance(acc, dict):
+            raise ApiError(400, "INVALID_FIELD")
+        _req_str(acc, "account_id", non_empty=True)
+        _req_str(acc, "customer_id", non_empty=True)
+        _req_int(acc, "balance", min_val=0)
+    _validate_ruleset(_req(cfg, "rules"))
+
+
+def validate_event(event: dict[str, Any]) -> datetime:
+    """Validate envelope and type-specific schema; returns parsed Dhaka `ts`."""
+    _req_str(event, "session_id", non_empty=True)
+    seq = _req_int(event, "seq", min_val=1)
+    ev_type = _req_str(event, "type")
+    if ev_type not in _EVENT_TYPE_SET:
+        raise ApiError(400, "UNKNOWN_TYPE")
+
+    ts = parse_timestamp(_req(event, "ts"))
+    parse_timestamp(_req(event, "received_at"))
+
+    if ev_type == "SESSION_START":
+        if seq != 1:
+            raise ApiError(400, "INVALID_FIELD")
+        _validate_config(event)
+    elif ev_type == "SESSION_END":
+        pass
+    elif ev_type == "RULES_UPDATE":
+        _validate_ruleset(_req(event, "rules"))
+    elif ev_type == "ANALYST_VERDICT":
+        _req_int(event, "ref_seq", min_val=1)
+        _req_enum(event, "verdict", _VERDICT_SET)
+    elif ev_type == "BENEFICIARY_ADD":
+        _validate_customer(event)
+        _validate_beneficiary(event)
+    elif ev_type == "BILL_PAY":
+        _validate_customer(event)
+        _req_str(event, "account_id", non_empty=True)
+        _req_int(event, "amount", min_val=1)
+        _req_str(event, "biller_category")
+    elif ev_type == "CARD_TXN":
+        _validate_customer(event)
+        _req_str(event, "account_id", non_empty=True)
+        _req_int(event, "amount", min_val=1)
+        _req_str(event, "card_id", non_empty=True)
+        _validate_merchant(event)
+        _req_enum(event, "entry_mode", _ENTRY_MODE_SET)
+    elif ev_type == "DEVICE_CHANGE":
+        _validate_customer(event)
+        _req_str(event, "old_device_id", non_empty=True)
+        _req_str(event, "new_device_id", non_empty=True)
+    elif ev_type == "LOGIN":
+        _validate_customer(event)
+        _req_str(event, "device_id", non_empty=True)
+        _req_str(event, "geo")
+        _req_bool(event, "success")
+    elif ev_type == "MFS_CASHOUT":
+        _validate_customer(event)
+        _req_str(event, "account_id", non_empty=True)
+        _req_int(event, "amount", min_val=1)
+        _req_str(event, "agent_id", non_empty=True)
+        _req_str(event, "geo")
+        _opt_memo(event)
+    elif ev_type == "PASSWORD_RESET":
+        _validate_customer(event)
+        _req_str(event, "device_id", non_empty=True)
+        _req_str(event, "method")
+    elif ev_type == "REMITTANCE_IN":
+        _validate_customer(event)
+        _req_str(event, "account_id", non_empty=True)
+        _req_int(event, "amount", min_val=1)
+        _req_str(event, "source_country")
+    elif ev_type == "SALARY_CREDIT":
+        _validate_customer(event)
+        _req_str(event, "account_id", non_empty=True)
+        _req_int(event, "amount", min_val=1)
+        _req_str(event, "source")
+    elif ev_type == "SIM_SWAP":
+        _validate_customer(event)
+    elif ev_type == "TRANSFER":
+        _validate_customer(event)
+        _req_str(event, "account_id", non_empty=True)
+        _req_int(event, "amount", min_val=1)
+        _req_enum(event, "rail", _RAIL_SET)
+        _req_str(event, "device_id", non_empty=True)
+        _req_str(event, "geo")
+        _validate_counterparty(event)
+        _opt_memo(event)
+
+    return ts
+
+
+def canonical_payload(event: dict[str, Any]) -> str:
+    """Canonical JSON representation for duplicate / PAYLOAD_MISMATCH comparison.
+
+    Excludes `received_at` (§7.2: no rule and no pipeline step uses it).
+    """
+    content = {k: v for k, v in event.items() if k != "received_at"}
+    return json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
