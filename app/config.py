@@ -88,8 +88,8 @@ def get_settings() -> Settings:
         openrouter_api_key=env("OPENROUTER_API_KEY", ""),
         openrouter_model=env("OPENROUTER_MODEL", "openai/gpt-oss-120b"),
         openrouter_base_url=env("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
-        compile_budget_seconds=float(env("COMPILE_BUDGET_SECONDS", "6.8")),
-        llm_attempt_timeout_seconds=float(env("LLM_ATTEMPT_TIMEOUT_SECONDS", "4.5")),
+        compile_budget_seconds=float(env("COMPILE_BUDGET_SECONDS", "5.4")),
+        llm_attempt_timeout_seconds=float(env("LLM_ATTEMPT_TIMEOUT_SECONDS", "3.6")),
         llm_connect_timeout_seconds=float(env("LLM_CONNECT_TIMEOUT_SECONDS", "2.0")),
-        max_sessions=int(env("MAX_SESSIONS", "2000")),
+        max_sessions=int(env("MAX_SESSIONS", "0")),
     )

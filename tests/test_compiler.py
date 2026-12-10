@@ -489,3 +489,69 @@ def test_dynamic_gemini_model_discovery_and_failover(monkeypatch):
         server.shutdown()
         get_gemini_selector().reset()
         get_settings.cache_clear()
+
+
+def test_nesting_depth_5_explicit_string_type_and_emergency_fallback():
+    from app.llm import LLMError
+
+    # 1. Explicit 'the string "7000"' rejected if LLM emits integer 7000
+    inp_str = [{
+        "id": "R-STR",
+        "text": 'If the amount equals the string "7000", hold it for the analysts with no fraud reason, and keep checking the rest.',
+    }]
+    bad_str = {
+        "rules": [{
+            "id": "R-STR",
+            "when": {"fact": "event.amount", "op": "eq", "value": 7000},
+            "then": {"decision": "HOLD", "reason": "NONE", "freeze": False},
+            "stop": False,
+        }]
+    }
+    with pytest.raises(CompilationError) as exc:
+        validate_compiled_rules(inp_str, bad_str)
+    assert any(i["code"] == "EXPLICIT_STRING_TYPE_LOST" for i in exc.value.issues)
+
+    # 2. Nesting depth: 5 compound levels passes, 6 compound levels raises NESTING_TOO_DEEP
+    leaf = {"fact": "event.amount", "op": "eq", "value": 100}
+    lvl5 = {"all": [{"any": [{"not": {"all": [{"any": [leaf]}]}}]}]}
+    lvl6 = {"not": lvl5}
+    inp_nest = [{
+        "id": "R-N",
+        "text": "If the amount equals 100, hold it with no fraud reason, and keep checking the rest.",
+    }]
+    assert "R-N" in validate_compiled_rules(inp_nest, {
+        "rules": [{"id": "R-N", "when": lvl5, "then": {"decision": "HOLD", "reason": "NONE", "freeze": False}, "stop": False}]
+    })
+    with pytest.raises(CompilationError) as exc6:
+        validate_compiled_rules(inp_nest, {
+            "rules": [{"id": "R-N", "when": lvl6, "then": {"decision": "HOLD", "reason": "NONE", "freeze": False}, "stop": False}]
+        })
+    assert any(i["code"] == "NESTING_TOO_DEEP" for i in exc6.value.issues)
+
+    # 3. Emergency deterministic §1.7 fallback compiles Night 0 rules when all LLMs fail!
+    async def dead_llm(_sys, _user, _timeout):
+        raise LLMError("Simulated total LLM outage / 429")
+
+    compiler = RuleCompiler(model=dead_llm, max_attempts=1)
+    rs = asyncio.run(compiler.compile_ruleset({
+        "version": "R-2",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [
+            {
+                "id": "R-ATO-02",
+                "priority": 10,
+                "enabled": True,
+                "text": "Decline it as an account takeover and freeze the account when three things come together: the customer's latest SIM swap was 60 minutes ago or less, it's a transfer to a payee this customer has never paid before, and either the amount is at least 50000 Taka or this account already made at least 1 outgoing payment (a transfer, MFS cash-out, card payment or bill payment) in the 10 minutes before this one. Once that matches, don't check any further rules.",
+            },
+            {
+                "id": "R-ATO-03",
+                "priority": 20,
+                "enabled": True,
+                "text": "If the customer has failed to log in 2 or more times in the 45 minutes before this event, and their SIM was swapped 60 minutes ago or less, hold it for the analysts as an account takeover, and keep checking the rest.",
+            },
+        ],
+    }))
+    assert [r.id for r in rs.rules] == ["R-ATO-02", "R-ATO-03"]
+    assert set(rs.required_facts) == {
+        "f.mins_since_sim_swap", "counterparty.is_new", "f.out_count_10m", "f.failed_logins_45m",
+    }

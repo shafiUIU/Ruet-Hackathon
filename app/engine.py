@@ -234,7 +234,7 @@ def compute_feature(
 
     for entry in reversed(history):
         if entry.ts_sec < cutoff:
-            break
+            continue
         if entry.ts_sec > ts_sec:
             continue
         e = entry.event

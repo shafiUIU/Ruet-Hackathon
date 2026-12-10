@@ -161,11 +161,24 @@ class NightSession:
                 entry = self.pending[seq]
                 try:
                     status, body = await self._process_in_order(entry)
-                except BaseException as exc:
+                except asyncio.CancelledError:
                     self.pending.pop(seq, None)
                     if not entry.future.done():
-                        entry.future.set_exception(exc)
+                        entry.future.cancel()
                     raise
+                except Exception:
+                    logger.exception(
+                        "[session %s] unexpected error processing seq %d; advancing cursor",
+                        self.session_id,
+                        seq,
+                    )
+                    status, body = 500, {"error": "INTERNAL_ERROR"}
+                    self.pending.pop(seq, None)
+                    self.next_seq = seq + 1
+                    if not entry.future.done():
+                        entry.future.set_result((status, body))
+                    continue
+
                 # Atomically commit result and advance sequence cursor
                 self.processed[seq] = StoredResult(entry.canonical, status, body)
                 self.pending.pop(seq, None)
@@ -206,7 +219,7 @@ class NightSession:
         ev_type = ev["type"]
 
         if ev_type == "SESSION_START":
-            rem_budget = max(1.0, 7.2 - (monotonic() - entry.arrived_at))
+            rem_budget = max(1.0, 6.6 - (monotonic() - entry.arrived_at))
             try:
                 self.active_ruleset = await self._compiler.compile_ruleset(
                     ev["config"]["rules"],
@@ -224,7 +237,7 @@ class NightSession:
             return 200, _ack()
 
         if ev_type == "RULES_UPDATE":
-            rem_budget = max(1.0, 7.2 - (monotonic() - entry.arrived_at))
+            rem_budget = max(1.0, 6.6 - (monotonic() - entry.arrived_at))
             try:
                 self.active_ruleset = await self._compiler.compile_ruleset(
                     ev["rules"],
@@ -399,8 +412,10 @@ class SessionManager:
         self._sessions: dict[str, NightSession] = {}
 
     def _maybe_evict(self) -> None:
+        # max_sessions <= 0 (the default) disables eviction so late duplicates after
+        # SESSION_END always return their stored responses.
         limit = get_settings().max_sessions
-        if len(self._sessions) <= limit:
+        if limit <= 0 or len(self._sessions) <= limit:
             return
         for sid in list(self._sessions):
             sess = self._sessions[sid]

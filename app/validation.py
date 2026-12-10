@@ -23,7 +23,8 @@ from app.keywords import (
 
 DHAKA_TZ = timezone(timedelta(hours=6))
 
-_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[+-]\d{2}:\d{2}|Z)$")
+# §7.2: Timestamps are always sent as YYYY-MM-DDTHH:MM:SS+06:00 (whole seconds, Bangladesh time).
+_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+06:00$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 _EVENT_TYPE_SET = frozenset(EVENT_TYPES)
@@ -75,8 +76,7 @@ def parse_timestamp(value: Any) -> datetime:
     if not isinstance(value, str) or not _TS_RE.match(value):
         raise ApiError(400, "INVALID_FIELD")
     try:
-        iso = value[:-1] + "+00:00" if value.endswith("Z") else value
-        dt = datetime.fromisoformat(iso)
+        dt = datetime.fromisoformat(value)
     except ValueError:
         raise ApiError(400, "INVALID_FIELD") from None
     return dt.astimezone(DHAKA_TZ)
@@ -101,7 +101,7 @@ def _req_str(obj: dict[str, Any], key: str, *, non_empty: bool = False) -> str:
     val = _req(obj, key)
     if not isinstance(val, str):
         raise ApiError(400, "INVALID_FIELD")
-    if non_empty and not val:
+    if non_empty and not val.strip():
         raise ApiError(400, "INVALID_FIELD")
     return val
 
@@ -189,10 +189,14 @@ def _validate_ruleset(rules_obj: Any) -> None:
     rules = _req(rules_obj, "rules")
     if not isinstance(rules, list):
         raise ApiError(400, "INVALID_FIELD")
+    seen_ids: set[str] = set()
     for r in rules:
         if not isinstance(r, dict):
             raise ApiError(400, "INVALID_FIELD")
-        _req_str(r, "id", non_empty=True)
+        rid = _req_str(r, "id", non_empty=True)
+        if rid in seen_ids:
+            raise ApiError(400, "INVALID_FIELD")
+        seen_ids.add(rid)
         _req_int(r, "priority")
         _req_bool(r, "enabled")
         _req_str(r, "text")
@@ -207,10 +211,14 @@ def _validate_config(obj: dict[str, Any]) -> None:
     accounts = _req(cfg, "accounts")
     if not isinstance(accounts, list):
         raise ApiError(400, "INVALID_FIELD")
+    seen_accounts: set[str] = set()
     for acc in accounts:
         if not isinstance(acc, dict):
             raise ApiError(400, "INVALID_FIELD")
-        _req_str(acc, "account_id", non_empty=True)
+        aid = _req_str(acc, "account_id", non_empty=True)
+        if aid in seen_accounts:
+            raise ApiError(400, "INVALID_FIELD")
+        seen_accounts.add(aid)
         _req_str(acc, "customer_id", non_empty=True)
         _req_int(acc, "balance", min_val=0)
     _validate_ruleset(_req(cfg, "rules"))
@@ -298,10 +306,103 @@ def validate_event(event: dict[str, Any]) -> datetime:
     return ts
 
 
+_CUSTOMER_KEYS = (
+    "id", "segment", "age_band", "account_age_days",
+    "last_active_days", "avg_monthly_out", "home_geo",
+)
+_COUNTERPARTY_KEYS = ("account_id", "bank", "name", "first_seen")
+_BENEFICIARY_KEYS = ("account_id", "bank", "name")
+_MERCHANT_KEYS = ("id", "category", "country")
+_TYPE_TOP_KEYS: dict[str, tuple[str, ...]] = {
+    "SESSION_START": ("config",),
+    "SESSION_END": (),
+    "RULES_UPDATE": ("rules",),
+    "ANALYST_VERDICT": ("ref_seq", "verdict"),
+    "BENEFICIARY_ADD": ("customer", "beneficiary"),
+    "BILL_PAY": ("customer", "account_id", "amount", "biller_category"),
+    "CARD_TXN": ("customer", "account_id", "amount", "card_id", "merchant", "entry_mode"),
+    "DEVICE_CHANGE": ("customer", "old_device_id", "new_device_id"),
+    "LOGIN": ("customer", "device_id", "geo", "success"),
+    "MFS_CASHOUT": ("customer", "account_id", "amount", "agent_id", "geo", "memo"),
+    "PASSWORD_RESET": ("customer", "device_id", "method"),
+    "REMITTANCE_IN": ("customer", "account_id", "amount", "source_country"),
+    "SALARY_CREDIT": ("customer", "account_id", "amount", "source"),
+    "SIM_SWAP": ("customer",),
+    "TRANSFER": ("customer", "account_id", "amount", "rail", "device_id", "geo", "counterparty", "memo"),
+}
+
+
+def _canon_ruleset(rs: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "version": rs["version"],
+        "default": {
+            "decision": rs["default"]["decision"],
+            "reason": rs["default"]["reason"],
+        },
+        "rules": [
+            {
+                "id": r["id"],
+                "priority": r["priority"],
+                "enabled": r["enabled"],
+                "text": r["text"],
+            }
+            for r in rs["rules"]
+        ],
+    }
+
+
+def _canon_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "night_start": cfg["night_start"],
+        "night_end": cfg["night_end"],
+        "hold_capacity_per_hour": cfg["hold_capacity_per_hour"],
+        "gap_timeout_ms": cfg["gap_timeout_ms"],
+        "accounts": [
+            {
+                "account_id": a["account_id"],
+                "customer_id": a["customer_id"],
+                "balance": a["balance"],
+            }
+            for a in cfg["accounts"]
+        ],
+        "rules": _canon_ruleset(cfg["rules"]),
+    }
+
+
 def canonical_payload(event: dict[str, Any]) -> str:
     """Canonical JSON representation for duplicate / PAYLOAD_MISMATCH comparison.
 
-    Excludes `received_at` (§7.2: no rule and no pipeline step uses it).
+    Projects only documented schema fields for the event type, ignoring `received_at`
+    and any unlisted extra fields (§7.2: 'Fields that are not listed in this document
+    may appear on any event. Ignore them.').
     """
-    content = {k: v for k, v in event.items() if k != "received_at"}
+    ev_type = event["type"]
+    content: dict[str, Any] = {
+        "session_id": event["session_id"],
+        "seq": event["seq"],
+        "type": ev_type,
+        "ts": event["ts"],
+    }
+    for k in _TYPE_TOP_KEYS.get(ev_type, ()):
+        if k == "customer":
+            src = event["customer"]
+            content[k] = {ck: src[ck] for ck in _CUSTOMER_KEYS}
+        elif k == "counterparty":
+            src = event["counterparty"]
+            content[k] = {ck: src[ck] for ck in _COUNTERPARTY_KEYS}
+        elif k == "beneficiary":
+            src = event["beneficiary"]
+            content[k] = {ck: src[ck] for ck in _BENEFICIARY_KEYS}
+        elif k == "merchant":
+            src = event["merchant"]
+            content[k] = {ck: src[ck] for ck in _MERCHANT_KEYS}
+        elif k == "rules":
+            content[k] = _canon_ruleset(event["rules"])
+        elif k == "config":
+            content[k] = _canon_config(event["config"])
+        elif k == "memo":
+            content[k] = event.get("memo")
+        else:
+            content[k] = event[k]
+
     return json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False)

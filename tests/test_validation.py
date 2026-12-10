@@ -86,7 +86,7 @@ def test_all_400_codes_and_seq_not_consumed():
             del no_fs["counterparty"]["first_seen"]
             assert (await c.post("/decide", json=no_fs)).json() == {"error": "MISSING_FIELD"}
 
-            # INVALID_FIELD: non-positive, float, bool, unknown rail, malformed ts
+            # INVALID_FIELD: non-positive, float, bool, unknown rail, malformed/non-+06:00 ts, whitespace ID, dup rule.id
             for bad in (
                 dict(_valid_transfer(), amount=0),
                 dict(_valid_transfer(), amount=-5),
@@ -95,6 +95,20 @@ def test_all_400_codes_and_seq_not_consumed():
                 dict(_valid_transfer(), rail="SWIFT"),
                 dict(_valid_transfer(), ts="2026-12-10 22:05:00"),
                 dict(_valid_transfer(), ts="2026-02-30T22:05:00+06:00"),
+                dict(_valid_transfer(), ts="2026-12-10T16:05:00Z"),
+                dict(_valid_transfer(), ts="2026-12-10T16:05:00+00:00"),
+                dict(_valid_transfer(), device_id="   "),
+                {
+                    "session_id": "S-V", "seq": 2, "type": "RULES_UPDATE",
+                    "ts": "2026-12-10T22:05:00+06:00", "received_at": "2026-12-10T22:05:00+06:00",
+                    "rules": {
+                        "version": "V-DUP", "default": {"decision": "APPROVE", "reason": "NONE"},
+                        "rules": [
+                            {"id": "R-DUP", "priority": 10, "enabled": True, "text": "a"},
+                            {"id": "R-DUP", "priority": 20, "enabled": True, "text": "b"},
+                        ],
+                    },
+                },
             ):
                 r = await c.post("/decide", json=bad)
                 assert (r.status_code, r.json()) == (400, {"error": "INVALID_FIELD"})
@@ -114,5 +128,11 @@ def test_all_400_codes_and_seq_not_consumed():
             r_ok = await c.post("/decide", json=ok_ev)
             assert r_ok.status_code == 200
             assert r_ok.json()["balance_after"] == 4000
+
+            # Duplicate with a DIFFERENT unlisted extra field is still a valid duplicate (§7.2: ignore unlisted fields)
+            dup_ev = dict(_valid_transfer(seq=2), extra_unlisted_field={"a": 999}, another_extra="ignored")
+            r_dup = await c.post("/decide", json=dup_ev)
+            assert r_dup.status_code == 200
+            assert r_dup.json() == r_ok.json()
 
     asyncio.run(run())

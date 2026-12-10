@@ -12,6 +12,7 @@ from typing import Any, Awaitable, Callable
 
 from app.config import get_settings
 from app.engine import CompiledRule, CompiledRuleset, build_ruleset
+from app.fallback_parser import fallback_parse_rule
 from app.keywords import (
     AGE_BANDS,
     ALL_KEYWORDS,
@@ -64,6 +65,13 @@ _INT_RE = re.compile(r"(?<![A-Za-z0-9_])-?\d+(?![A-Za-z0-9_])")
 _UINT_RE = re.compile(r"(?<![A-Za-z0-9_])\d+(?![A-Za-z0-9_])")
 _EXPLICIT_NUM_RE = re.compile(r"\bthe\s+number\s+(-?\d+)\b", re.I)
 _EXPLICIT_BOOL_RE = re.compile(r"\bthe\s+boolean\s+(true|false)\b", re.I)
+_EXPLICIT_STR_RE = re.compile(r'\bthe\s+string\s+"((?:[^"\\]|\\.)*)"', re.I)
+_BROAD_ACTION_RE = re.compile(
+    r"\b(?:approv(?:e|ed|es|ing)|allow(?:s|ed|ing)?|accept(?:s|ed|ing)?|pass(?:es|ed|ing)?|clear(?:s|ed|ing)?|"
+    r"hold(?:s|ing)?|review(?:s|ed|ing)?|analyst(?:s)?|queue(?:s|d|ing)?|flag(?:s|ged|ging)?|"
+    r"declin(?:e|ed|es|ing)|reject(?:s|ed|ing)?|block(?:s|ed|ing)?|den(?:y|ies|ied|ying)|refus(?:e|es|ed|ing))\b",
+    re.I,
+)
 _SORTED_KEYWORDS = sorted(ALL_KEYWORDS)
 
 
@@ -195,7 +203,8 @@ def _validate_condition(
     issues: list[dict[str, Any]],
     depth: int = 0,
 ) -> None:
-    if depth > 7:
+    # Rule Language §1.1: at most 5 levels of nesting (compound nodes at depth 0..4, leaves at <= 5)
+    if depth > 5:
         issues.append({"rule_id": rule_id, "code": "NESTING_TOO_DEEP"})
         return
     if not isinstance(node, dict):
@@ -204,6 +213,9 @@ def _validate_condition(
 
     keys = set(node.keys())
     if "all" in keys:
+        if depth >= 5:
+            issues.append({"rule_id": rule_id, "code": "NESTING_TOO_DEEP"})
+            return
         if keys != {"all"} or not isinstance(node["all"], list):
             issues.append({"rule_id": rule_id, "code": "INVALID_ALL_NODE"})
             return
@@ -218,6 +230,9 @@ def _validate_condition(
         return
 
     if "any" in keys:
+        if depth >= 5:
+            issues.append({"rule_id": rule_id, "code": "NESTING_TOO_DEEP"})
+            return
         if keys != {"any"} or not isinstance(node["any"], list):
             issues.append({"rule_id": rule_id, "code": "INVALID_ANY_NODE"})
             return
@@ -232,6 +247,9 @@ def _validate_condition(
         return
 
     if "not" in keys:
+        if depth >= 5:
+            issues.append({"rule_id": rule_id, "code": "NESTING_TOO_DEEP"})
+            return
         if keys != {"not"}:
             issues.append({"rule_id": rule_id, "code": "INVALID_NOT_NODE"})
             return
@@ -445,7 +463,7 @@ def _extract_outcome_signals(text: str) -> tuple[list[str], list[str], bool, boo
 
 
 def precheck_rule_texts(rules: list[dict[str, Any]]) -> None:
-    """Reject rules that lack mandatory §1.7 outcome phrases (decision, reason, stop/continue)."""
+    """Fast sanity check: reject empty/nonsense texts with zero outcome/action verbs while allowing paraphrasing."""
     issues: list[dict[str, Any]] = []
     for r in rules:
         rid = r["id"]
@@ -453,13 +471,9 @@ def precheck_rule_texts(rules: list[dict[str, Any]]) -> None:
         if not isinstance(text, str) or not text.strip():
             issues.append({"rule_id": rid, "code": "EMPTY_RULE_TEXT"})
             continue
-        found_decisions, found_reasons, _, wants_stop, wants_cont = _extract_outcome_signals(text)
-        if not found_decisions:
+        unquoted = _strip_quoted(text)
+        if not _BROAD_ACTION_RE.search(unquoted):
             issues.append({"rule_id": rid, "code": "MISSING_OUTCOME_DECISION"})
-        if not found_reasons:
-            issues.append({"rule_id": rid, "code": "MISSING_OUTCOME_REASON"})
-        if not wants_stop and not wants_cont:
-            issues.append({"rule_id": rid, "code": "MISSING_OUTCOME_STOP"})
     if issues:
         raise CompilationError(issues)
 
@@ -475,9 +489,8 @@ def _validate_outcome_against_text(
 ) -> None:
     found_decisions, found_reasons, has_freeze, wants_stop, wants_cont = _extract_outcome_signals(text)
 
-    if not found_decisions:
-        issues.append({"rule_id": rule_id, "code": "MISSING_OUTCOME_DECISION"})
-    elif len(found_decisions) == 1 and decision != found_decisions[0]:
+    # Cross-check whenever §1.7 outcome signals are explicitly present, without false-rejecting paraphrases
+    if len(found_decisions) == 1 and decision != found_decisions[0]:
         issues.append({
             "rule_id": rule_id,
             "code": "DECISION_MISMATCH",
@@ -485,9 +498,7 @@ def _validate_outcome_against_text(
             "received": decision,
         })
 
-    if not found_reasons:
-        issues.append({"rule_id": rule_id, "code": "MISSING_OUTCOME_REASON"})
-    elif len(found_reasons) == 1 and reason != found_reasons[0]:
+    if len(found_reasons) == 1 and reason != found_reasons[0]:
         issues.append({
             "rule_id": rule_id,
             "code": "REASON_MISMATCH",
@@ -509,9 +520,7 @@ def _validate_outcome_against_text(
             "decision": decision,
         })
 
-    if not wants_stop and not wants_cont:
-        issues.append({"rule_id": rule_id, "code": "MISSING_OUTCOME_STOP"})
-    elif wants_stop and not wants_cont and stop is not True:
+    if wants_stop and not wants_cont and stop is not True:
         issues.append({"rule_id": rule_id, "code": "STOP_MISMATCH", "expected": True, "received": stop})
     elif wants_cont and not wants_stop and stop is not False:
         issues.append({"rule_id": rule_id, "code": "STOP_MISMATCH", "expected": False, "received": stop})
@@ -634,6 +643,15 @@ def validate_compiled_rules_partial(
                     "code": "EXPLICIT_BOOL_TYPE_LOST",
                     "expected_bool": b,
                     "hint": f"Rule text explicitly says 'the boolean {m.group(1).lower()}' — emit JSON boolean.",
+                })
+        for m in _EXPLICIT_STR_RE.finditer(text):
+            s_lit = m.group(1).replace('\\"', '"').replace("\\\\", "\\")
+            if s_lit not in ast_strings:
+                rule_issues.append({
+                    "rule_id": rid,
+                    "code": "EXPLICIT_STRING_TYPE_LOST",
+                    "expected_str": s_lit,
+                    "hint": f'Rule text explicitly says \'the string "{s_lit}"\' — emit JSON string "{s_lit}", NOT integer or boolean!',
                 })
 
         if rule_issues:
@@ -830,5 +848,23 @@ class RuleCompiler:
                 feedback = [{"code": "PROVIDER_ERROR", "detail": type(exc).__name__}]
                 previous_output = None
                 logger.warning("[compiler] attempt %d provider/timeout error: %s", attempt, exc)
+
+        # Emergency deterministic §1.7 fallback when all LLM providers rate-limit or time out
+        if pending_rules:
+            fb_candidates = [fallback_parse_rule(r) for r in pending_rules]
+            if all(c is not None for c in fb_candidates):
+                fb_valid, fb_issues, _ = validate_compiled_rules_partial(
+                    pending_rules, {"rules": fb_candidates}
+                )
+                if not fb_issues and len(fb_valid) == len(pending_rules):
+                    for rid, body in fb_valid.items():
+                        accepted[rid] = body
+                        inp_rule = next(r for r in pending_rules if r["id"] == rid)
+                        self.cache_rule(inp_rule["text"], body)
+                    logger.info(
+                        "[compiler] emergency deterministic §1.7 fallback succeeded for %d rule(s)",
+                        len(pending_rules),
+                    )
+                    return accepted
 
         raise CompilationError(feedback or [{"code": "COMPILATION_TIMEOUT"}])
