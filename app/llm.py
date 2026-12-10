@@ -189,7 +189,7 @@ class DynamicModelSelector:
     async def discover(
         self, base_url: str, api_key: str, *, timeout: float = 2.0, connect_timeout: float = 1.5
     ) -> list[str]:
-        cache_key = base_url.rstrip("/")
+        cache_key = f"{base_url.rstrip('/')}|{_key_tag(api_key)}"
         now = time.monotonic()
         cached = self._discovered.get(cache_key)
         if cached is not None and now - cached[0] < self._discovery_ttl:
@@ -256,7 +256,7 @@ class DynamicModelSelector:
         preferred_first: str | None = None,
     ) -> list[str]:
         key_tag = _key_tag(api_key)
-        cache_key = base_url.rstrip("/")
+        cache_key = f"{base_url.rstrip('/')}|{key_tag}"
         now = time.monotonic()
         cached = self._discovered.get(cache_key)
         discovered: list[str] = []

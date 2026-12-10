@@ -85,6 +85,9 @@ def test_all_400_codes_and_seq_not_consumed():
             null_amt = dict(_valid_transfer(), amount=None)
             assert (await c.post("/decide", json=null_amt)).json() == {"error": "MISSING_FIELD"}
 
+            bad_start_no_cfg = {"session_id": "S-V", "seq": 2, "type": "SESSION_START", "ts": "2026-12-10T22:05:00+06:00", "received_at": "2026-12-10T22:05:00+06:00"}
+            assert (await c.post("/decide", json=bad_start_no_cfg)).json() == {"error": "MISSING_FIELD"}
+
             no_fs = _valid_transfer()
             del no_fs["counterparty"]["first_seen"]
             assert (await c.post("/decide", json=no_fs)).json() == {"error": "MISSING_FIELD"}
@@ -101,6 +104,7 @@ def test_all_400_codes_and_seq_not_consumed():
                 dict(_valid_transfer(), ts="2026-12-10T16:05:00Z"),
                 dict(_valid_transfer(), ts="2026-12-10T16:05:00+00:00"),
                 dict(_valid_transfer(), device_id="   "),
+                dict(_start(), config=dict(_start()["config"], night_end="2026-12-10T22:00:00+06:00")),
                 {
                     "session_id": "S-V", "seq": 2, "type": "RULES_UPDATE",
                     "ts": "2026-12-10T22:05:00+06:00", "received_at": "2026-12-10T22:05:00+06:00",

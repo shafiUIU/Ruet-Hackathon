@@ -207,8 +207,10 @@ def _validate_ruleset(rules_obj: Any) -> None:
 
 def _validate_config(obj: dict[str, Any]) -> None:
     cfg = _req_dict(obj, "config")
-    parse_timestamp(_req(cfg, "night_start"))
-    parse_timestamp(_req(cfg, "night_end"))
+    night_start = parse_timestamp(_req(cfg, "night_start"))
+    night_end = parse_timestamp(_req(cfg, "night_end"))
+    if night_end <= night_start:
+        raise ApiError(400, "INVALID_FIELD")
     _req_int(cfg, "hold_capacity_per_hour", min_val=0)
     _req_int(cfg, "gap_timeout_ms", min_val=0)
     accounts = _req(cfg, "accounts")
@@ -239,9 +241,9 @@ def validate_event(event: dict[str, Any]) -> datetime:
     parse_timestamp(_req(event, "received_at"))
 
     if ev_type == "SESSION_START":
+        _validate_config(event)
         if seq != 1:
             raise ApiError(400, "INVALID_FIELD")
-        _validate_config(event)
     elif ev_type == "SESSION_END":
         pass
     elif ev_type == "RULES_UPDATE":

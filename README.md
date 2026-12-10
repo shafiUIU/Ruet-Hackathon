@@ -45,8 +45,8 @@ POST /decide
 
 4. **LLM Rule Compiler with Guardrails, Dynamic Failover & §1.7 Fallback (`app/compiler.py`, `app/llm.py`, `app/fallback_parser.py`)**
    - Compiles enabled English rules into exact JSON ASTs in a single `temperature=0`, JSON-mode call using a compact pipe-delimited keyword table and rule-text cache (avoiding redundant LLM calls across sessions/updates).
-   - **Deterministic guardrails** check every compiled rule before accepting: exact keyword names (with close-match suggestions), explicit `unknown.<slug>` handling for intentionally undefined concepts, strict 5-level AST nesting limit (`depth < 5`), outcome cross-checks (`decision`, `reason`, `freeze`, `stop`), verbatim quoted literals (including Bangla), grounded integers, enum typing, fact-as-value prevention, and explicit type-mismatch preservation (`"the number N"`, `"the boolean X"`, `'the string "X"'`).
-   - **Partial-success repair** preserves valid rules and retries only failing rule(s) once within the configured compilation budget (`5.4 s` default, clamped to `6.6 - wait_time` if preceded by an OOO gap wait).
+   - **Deterministic guardrails** check every compiled rule before accepting: exact keyword names (with close-match suggestions), explicit `unknown.<slug>` validation (catching paraphrased existing keywords), strict 5-level AST nesting limit (`depth < 5`), outcome cross-checks (`decision`, `reason`, `freeze`, `stop`), `in`/`not_in` operator cross-checks, semicolon clause completeness checks, verbatim quoted literals (including Bangla), grounded integers, enum typing, fact-as-value prevention, and explicit type-mismatch preservation (`"the number N"`, `"the boolean X"`, `'the string "X"'`).
+   - **Partial-success repair** preserves valid rules and retries only failing rule(s) once within the configured compilation budget (`5.4 s` default, clamped to `6.4 - wait_time` if preceded by an OOO gap wait).
    - **Dynamic multi-key & multi-model failover**: supports rotating multiple API keys per provider (`KEY`, `KEY1`..`KEY10`, or comma-separated `KEYS`) across `PROVIDER_ORDER`, pre-discovers live available models from Groq (`/openai/v1/models`) and Google Gemini (`/v1beta/models`) at startup (disabling thinking overhead on non-lite Gemini Flash models), tracks per-key SHA-256 tag cooldowns on `404`/`429`/`5xx`, tries up to 2 Groq models / 3 Gemini models per slot, and optionally fails over to OpenAI or OpenRouter.
    - **Emergency deterministic §1.7 fallback (`app/fallback_parser.py`)**: if all LLM providers rate-limit or hit the timeout budget, compiles standard §1.7 English rules deterministically (with smart-quote/NBSP normalization) and validates them through the same guardrails, avoiding unnecessary `422` errors while still failing fast with `422 COMPILATION_FAILED` on genuinely uncompilable/nonsense text.
 
@@ -63,22 +63,61 @@ cd Ruet-Hackathon
 
 ### 2. Create a virtual environment & install dependencies
 
-**Windows (PowerShell):**
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements-dev.txt
-```
-
 **macOS / Linux:**
 ```bash
+# Create virtual environment
 python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements-dev.txt
-```
-*(Use `requirements.txt` instead of `requirements-dev.txt` for production-only installs without `pytest`.)*
 
-### 3. Configure environment variables (`.env`)
+# Activate it
+source .venv/bin/activate
+
+# Install server dependencies
+python -m pip install -r requirements.txt
+
+# Install pytest
+python -m pip install pytest
+
+# Install httpx
+python -m pip install httpx
+```
+
+**Windows (PowerShell):**
+```powershell
+# Create virtual environment
+python -m venv .venv
+
+# Activate it
+.\.venv\Scripts\Activate.ps1
+
+# Install server dependencies
+python -m pip install -r requirements.txt
+
+# Install pytest
+python -m pip install pytest
+
+# Install httpx
+python -m pip install httpx
+```
+
+*(Alternatively, `python -m pip install -r requirements-dev.txt` installs `fastapi`, `uvicorn`, `httpx`, and `pytest` in one command, and `requirements.txt` is used for production-only installs.)*
+
+### 3. Quick Test & Live Verification Commands
+
+```bash
+# Run tests
+python -m pytest -v
+
+# Health check
+curl -i https://ruet-hackathon-u437.onrender.com/health
+
+# Replay night test
+python tools/replay_night.py https://ruet-hackathon-u437.onrender.com
+
+# Timing rush test
+python tools/test_timing_rush.py https://ruet-hackathon-u437.onrender.com
+```
+
+### 4. Configure environment variables (`.env`)
 
 Copy `.env.example` to `.env` (git-ignored) and add your API key(s):
 
@@ -94,7 +133,7 @@ cp .env.example .env
 
 Edit `.env` and fill in at least one provider key (`GROQ_API_KEY` / `GROQ_API_KEY1`..`2` / `GROQ_API_KEYS`, and optionally `GEMINI_API_KEY` / `GEMINI_API_KEY1`..`2` / `GEMINI_API_KEYS`). `app/config.py` loads `.env` automatically at startup without overwriting already-exported environment variables.
 
-### 4. Start the local server
+### 5. Start the local server
 
 > **Important:** Always run with `--workers 1` because per-session night state (sequencer buffers, balances, holds, freezes, and cached responses) lives in process memory.
 
@@ -103,7 +142,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 *(Use `--host 0.0.0.0` if accessing the server from another machine or container.)*
 
-### 5. Quick smoke check
+### 6. Local smoke check
 
 In a second terminal:
 
@@ -125,7 +164,7 @@ Expected response: `HTTP 200` with `{"status":"ok"}`. Interactive OpenAPI docs a
 |---|---|---|
 | `PROVIDER_ORDER` | `groq,groq,groq,gemini,gemini,gemini,openai,openrouter` *(in `render.yaml`: `groq,groq,groq,gemini,gemini,gemini`)* | Comma-separated failover chain tried left-to-right. Repeating a provider cycles through its configured keys/models; any extra configured keys/providers are auto-appended. |
 | `GROQ_API_KEY` / `GROQ_API_KEY1..10` / `GROQ_API_KEYS` | *(none)* | Single key, numbered keys, or comma-separated Groq API keys rotated across `groq` slots. |
-| `GROQ_MODEL` / `GROQ_MODEL1..10` / `GROQ_FALLBACK_MODEL` | `auto` *(in `render.yaml` / `.env.example`: `openai/gpt-oss-120b`, `llama-3.3-70b-versatile`, `openai/gpt-oss-20b`)* | Preferred Groq models per slot; live models are also discovered dynamically via `/openai/v1/models`. |
+| `GROQ_MODEL` / `GROQ_MODEL1..10` / `GROQ_FALLBACK_MODEL` | `auto` *(in `render.yaml` / `.env.example`: `openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `qwen/qwen3.8-27b`)* | Preferred Groq models per slot; live models are also discovered dynamically via `/openai/v1/models`. |
 | `GROQ_BASE_URL` | `https://api.groq.com/openai/v1` | Groq OpenAI-compatible API base URL. |
 | `GROQ_REASONING_EFFORT` | `low` | Sets `reasoning_effort` on `gpt-oss` models to keep responses fast. |
 | `GEMINI_API_KEY` / `GEMINI_API_KEY1..10` / `GEMINI_API_KEYS` | *(none)* | Single key, numbered keys, or comma-separated Gemini API keys rotated across `gemini` slots. |
@@ -210,7 +249,7 @@ On **Render**:
 - **Language & Libraries**: Python 3.12+ (compatible with 3.11+), [FastAPI](https://fastapi.tiangolo.com/), [Uvicorn](https://www.uvicorn.org/), [HTTPX](https://www.python-httpx.org/), [Pytest](https://pytest.org/).
 - **Hosting**: [Render](https://render.com/) (Docker web service).
 - **LLM APIs & Models**:
-  - [Groq Cloud API](https://groq.com/) (multi-key rotation & dynamic model discovery across live models including `openai/gpt-oss-120b`, `llama-3.3-70b-versatile`, `openai/gpt-oss-20b`, `qwen/qwen3-32b`)
+  - [Groq Cloud API](https://groq.com/) (multi-key rotation & dynamic model discovery across live models including `openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `qwen/qwen3.8-27b`)
   - [Google Gemini API](https://ai.google.dev/) (multi-key rotation & dynamic model discovery/failover across live Gemini Flash / Flash-Lite models)
   - Optional OpenAI-compatible fallbacks ([OpenAI](https://platform.openai.com/), [OpenRouter](https://openrouter.ai/))
 - **AI Coding Assistants Used** *(per Byte City Rulebook §4.1)*: Google Antigravity (Claude and Gemini models) was used during the live build window to assist with architecture design, implementation, guardrail validation, and test authoring. All submitted code was written and verified during the event.

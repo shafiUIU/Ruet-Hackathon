@@ -194,31 +194,50 @@ def _identify_fact(clause_low: str) -> tuple[str | None, int | None]:
     """Identify a §2 keyword from a lowercase unquoted clause, plus window minutes if matched."""
     c = clause_low
     inc = bool(
-        re.search(r"including\s+(?:this|the\s+current)|current\s+event\s+also\s+counts|this\s+event\s+also\s+counts", c)
+        re.search(
+            r"including\s+(?:this|the\s+current)|(?:this|the\s+current)\s+(?:event|payment|transfer)\s+also\s+counts|"
+            r"counting\s+this\s+(?:event|payment|transfer|one)(?:\s+too|\s+if\s+it\s+qualifies)?",
+            c,
+        )
     )
     wm = re.search(r"\b(\d+)\s+minutes\s+before\b", c)
     win = int(wm.group(1)) if wm else None
 
-    # --- Windowed features ---
+    # --- Windowed features (check outgoing / customer-composite sums BEFORE card/bill/cash-out substrings) ---
     if win is not None:
+        has_sum = "sum" in c or "total" in c
+        if has_sum and "customer" in c and "login" in c and win == 60:
+            return "f.cust_amt_60m", win
+        if has_sum and ("never paid" in c or "first_seen" in c or "new payee" in c) and win == 90:
+            return "f.out_new_sum_90m", win
+        if "outgoing" in c or ("transfer" in c and "bill" in c and "cash" in c):
+            if has_sum:
+                if win == 30 and inc:
+                    return "f.out_sum_30m_inc", win
+                if win in (15, 30, 60, 90) and not inc:
+                    return f"f.out_sum_{win}m", win
+            if win == 60 and not inc:
+                return "f.out_cnt_60m", win
+            if win in (10, 15, 20, 25, 30) and not inc:
+                return f"f.out_count_{win}m", win
         if "agent" in c and win == 90:
             return "f.agents_90m", win
-        if "bill" in c and win == 20:
+        if "bill" in c and "outgoing" not in c and win == 20:
             return "f.bills_20m", win
-        if ("small" in c or "100" in c) and "card" in c and win == 10:
+        if ("small" in c or "100" in c) and "card" in c and "outgoing" not in c and win == 10:
             return "f.small_card_10m", win
-        if ("largest" in c or "maximum" in c or "highest" in c) and "card" in c:
+        if ("largest" in c or "maximum" in c or "highest" in c) and "card" in c and "outgoing" not in c:
             if win == 120:
                 return "f.card_max_120m", win
             if win == 30 and not inc:
                 return "f.card_max_30m", win
-        if "card" in c:
+        if "card" in c and "outgoing" not in c:
             cmap = {5: "f.card_cnt_5m", 10: "f.card_count_10m", 15: "f.card_txn_15m", 30: "f.card_30m"}
             if win in cmap:
                 return cmap[win], win
-        if ("largest" in c or "maximum" in c) and ("cash-out" in c or "cashout" in c) and win == 45:
+        if ("largest" in c or "maximum" in c or "highest" in c) and ("cash-out" in c or "cashout" in c) and "outgoing" not in c and win == 45:
             return "f.cash_max_45m", win
-        if ("cash-out" in c or "cashout" in c):
+        if ("cash-out" in c or "cashout" in c) and "outgoing" not in c:
             if win == 10:
                 return "f.cashouts_10m", win
             if win == 60 and "customer" in c:
@@ -244,22 +263,8 @@ def _identify_fact(clause_low: str) -> tuple[str | None, int | None]:
                 return "f.failed_25m", win
             if win in (20, 30, 45, 60):
                 return f"f.failed_logins_{win}m", win
-        if "sum" in c and "customer" in c and "login" in c and win == 60:
-            return "f.cust_amt_60m", win
-        if "sum" in c and ("never paid" in c or "first_seen" in c or "new payee" in c) and win == 90:
-            return "f.out_new_sum_90m", win
-        if "sum" in c and ("outgoing" in c or "mfs" in c):
-            if win == 30 and inc:
-                return "f.out_sum_30m_inc", win
-            if win in (15, 30, 60, 90) and not inc:
-                return f"f.out_sum_{win}m", win
-        if ("largest" in c or "maximum" in c) and "transfer" in c and win == 60:
+        if ("largest" in c or "maximum" in c or "highest" in c) and "transfer" in c and win == 60:
             return "f.tr_max_60m", win
-        if "outgoing" in c or ("transfer" in c and "bill" in c):
-            if win == 60 and not inc:
-                return "f.out_cnt_60m", win
-            if win in (10, 15, 20, 25, 30) and not inc:
-                return f"f.out_count_{win}m", win
         return None, win
 
     # --- "Minutes since" & "latest earlier" features / built-ins ---
@@ -296,7 +301,7 @@ def _identify_fact(clause_low: str) -> tuple[str | None, int | None]:
     if ("percentage" in c or "percent" in c) and ("monthly" in c or "average" in c):
         return "txn.amount_pct_of_monthly_avg", None
     if ("usual city" in c or "home city" in c or "usual district" in c or "home district" in c) and (
-        "made" in c or "same" in c or "place" in c or "where" in c or "home" in c
+        "made" in c or "same" in c or "place" in c or "where" in c or "home" in c or "exactly" in c or "geo of the event" in c
     ):
         return "txn.geo_is_home", None
     if "hour" in c and "dhaka" in c:
@@ -315,7 +320,7 @@ def _identify_fact(clause_low: str) -> tuple[str | None, int | None]:
         return "event.customer.age_band", None
     if "segment" in c or any(s in c for s in ("elderly customer", "student customer", "salaried customer", "business customer")):
         return "event.customer.segment", None
-    if "usual city" in c or "home city" in c:
+    if "usual city" in c or "home city" in c or "usual district" in c or "home district" in c:
         return "event.customer.home_geo", None
     if "merchant" in c and "country" in c:
         return "event.merchant.country", None
@@ -360,6 +365,22 @@ def _identify_fact(clause_low: str) -> tuple[str | None, int | None]:
     return None, None
 
 
+def _infer_unknown_fact(low: str, win: int | None) -> str | None:
+    """Emit an explicit unknown.<slug> only for structured §1.7 clauses lacking a table keyword."""
+    if win is not None and "minutes before" in low:
+        return f"unknown.window_{win}m"
+    m = re.match(
+        r"^(?:the\s+(?:customer'?s|payee'?s|account'?s|merchant'?s|card'?s|transaction'?s)\s+([a-z][a-z0-9_ ]{1,40}?))"
+        r"\s+(?:is\s+(?:missing\s+or\s+null|more\s+than|less\s+than|at\s+(?:least|most)|not\s+equal|something\s+other|(?:one|none)\s+of)|equals\b)",
+        low,
+    )
+    if m:
+        slug = re.sub(r"[^a-z0-9]+", "_", m.group(1).strip()).strip("_")
+        if slug:
+            return f"unknown.{slug}"
+    return None
+
+
 def _parse_leaf(clause: str) -> dict[str, Any] | None:
     raw = clause.strip(" .,;:")
     if not raw:
@@ -381,11 +402,24 @@ def _parse_leaf(clause: str) -> dict[str, Any] | None:
 
     fact, win = _identify_fact(low)
     if fact is None:
-        return None
+        fact = _infer_unknown_fact(low, win)
+        if fact is None:
+            return None
 
     # Special shorthand boolean facts
-    if fact == "counterparty.is_new" and "the number" not in low and not quotes:
-        if "never paid" in low or ("is new" in low and "not" not in low):
+    if (
+        fact == "counterparty.is_new"
+        and "the number" not in low
+        and "the string" not in low
+        and not quotes
+    ):
+        if re.search(r"\bequals\s+false\b|\bis\s+false\b|\bthe\s+boolean\s+false\b", low) or "not" in low:
+            return {"fact": "counterparty.is_new", "op": "eq", "value": False}
+        if (
+            re.search(r"\bequals\s+true\b|\bis\s+true\b|\bthe\s+boolean\s+true\b|\bnever\s+paid\b", low)
+            or "is new" in low
+            or "new payee" in low
+        ):
             return {"fact": "counterparty.is_new", "op": "eq", "value": True}
         return {"fact": "counterparty.is_new", "op": "eq", "value": False}
 
@@ -521,19 +555,33 @@ def _parse_group(cond_text: str, depth: int = 0) -> dict[str, Any] | None:
         return None
     low = _strip_quotes(s).lower()
 
-    # Strip leading group introducers ("three things come together:", "all of these:", "any one of these:")
-    m_any_hdr = re.match(r"^(?:any\s+one\s+of\s+these|either\s+of\s+these|at\s+least\s+one\s+of\s+these)\s*:\s*(.*)$", s, flags=re.I | re.S)
+    # Strip leading group introducers ("any one of these is the case:", "all of these:", "three things come together:")
+    m_any_hdr = re.match(
+        r"^(?:any\s+one\s+of\s+these(?:\s+is\s+the\s+case)?|either\s+of\s+these|at\s+least\s+one\s+of\s+these)\s*:\s*(.*)$",
+        s,
+        flags=re.I | re.S,
+    )
     if m_any_hdr:
-        parts = _split_top(m_any_hdr.group(1), "or")
+        body = m_any_hdr.group(1)
+        parts = _split_top(body, ";")
+        if len(parts) < 2:
+            parts = _split_top(body, "or")
         parsed = [_parse_group(p, depth + 1) for p in parts]
         return {"any": parsed} if parsed and all(parsed) else None
 
-    s = re.sub(
-        r"^(?:(?:two|three|four|five|\d+)\s+things(?:\s+come\s+together)?|all\s+of\s+these)\s*:\s*",
-        "",
+    m_all_hdr = re.match(
+        r"^(?:(?:two|three|four|five|\d+)\s+things(?:\s+come\s+together)?|all\s+of\s+these(?:\s+are\s+the\s+case)?)\s*:\s*(.*)$",
         s,
-        flags=re.I,
+        flags=re.I | re.S,
     )
+    if m_all_hdr:
+        s = m_all_hdr.group(1)
+
+    semi_parts = _split_top(s, ";")
+    if len(semi_parts) >= 2:
+        parsed = [_parse_group(p, depth + 1) for p in semi_parts]
+        if all(parsed):
+            return {"all": parsed}
 
     # Check "either <A> or <B>" when entire group starts with either
     m_either = re.match(r"^either\s+(.*)$", s, flags=re.I | re.S)
@@ -582,7 +630,7 @@ def _parse_group(cond_text: str, depth: int = 0) -> dict[str, Any] | None:
 
 
 def _split_top(text: str, conj: str) -> list[str]:
-    if conj != "or":
+    if conj not in ("or", ";"):
         return [text]
     # Mask parenthetical explanations (...) and double-quoted strings "..." so we never split inside them
     masked = list(text)
@@ -612,21 +660,28 @@ def _split_top(text: str, conj: str) -> list[str]:
         i += 1
     mask_str = "".join(masked)
 
-    pattern = re.compile(
-        r",\s+or\s+|\s+or\s+(?!more\b|less\b|null\b|bill\s+payments?\b|card\s+payments?\b|mfs\s+cash-outs?\b|logins?\b|transfers?\b|district\b|at\s+another\b|a\s+point\s+of\s+sale\b)",
-        flags=re.I,
-    )
-    spans = [m.span() for m in pattern.finditer(mask_str)]
+    if conj == ";":
+        spans = [m.span() for m in re.finditer(r"\s*;\s*", mask_str)]
+    else:
+        pattern = re.compile(
+            r",\s+or\s+|\s+or\s+(?!more\b|less\b|null\b|bill\s+payments?\b|card\s+payments?\b|mfs\s+cash-outs?\b|logins?\b|transfers?\b|district\b|at\s+another\b|a\s+point\s+of\s+sale\b)",
+            flags=re.I,
+        )
+        spans = [m.span() for m in pattern.finditer(mask_str)]
     if not spans:
         return [text]
     out: list[str] = []
     prev = 0
     for start, end in spans:
-        piece = re.sub(r"^either\s+", "", text[prev:start].strip(), flags=re.I)
+        piece = text[prev:start].strip()
+        if conj == "or":
+            piece = re.sub(r"^either\s+", "", piece, flags=re.I)
         if piece:
             out.append(piece)
         prev = end
-    tail = re.sub(r"^either\s+", "", text[prev:].strip(), flags=re.I)
+    tail = text[prev:].strip()
+    if conj == "or":
+        tail = re.sub(r"^either\s+", "", tail, flags=re.I)
     if tail:
         out.append(tail)
     return out

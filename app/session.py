@@ -224,7 +224,7 @@ class NightSession:
         ev_type = ev["type"]
 
         if ev_type == "SESSION_START":
-            rem_budget = max(1.0, 6.6 - (monotonic() - entry.arrived_at))
+            rem_budget = max(0.0, 6.4 - (monotonic() - entry.arrived_at))
             try:
                 self.active_ruleset = await self._compiler.compile_ruleset(
                     ev["config"]["rules"],
@@ -242,7 +242,7 @@ class NightSession:
             return 200, _ack()
 
         if ev_type == "RULES_UPDATE":
-            rem_budget = max(1.0, 6.6 - (monotonic() - entry.arrived_at))
+            rem_budget = max(0.0, 6.4 - (monotonic() - entry.arrived_at))
             try:
                 self.active_ruleset = await self._compiler.compile_ruleset(
                     ev["rules"],

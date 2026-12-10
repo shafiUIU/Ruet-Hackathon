@@ -573,3 +573,81 @@ def test_nesting_depth_5_explicit_string_type_and_emergency_fallback():
         "value": ["জরুরি", "Cash"],
     }
     assert rs_smart.rules[0].stop is True
+
+
+def test_semicolon_fallback_operator_and_uncompilable_guards():
+    from app.llm import LLMError
+
+    # 1. Fallback compiles counterparty.is_new 'equals true' as True, unknown.* cleanly, and semicolon multi-clause rules without dropping clauses
+    async def dead_llm(_sys, _user, _timeout):
+        raise LLMError("outage")
+
+    dead_compiler = RuleCompiler(model=dead_llm, max_attempts=1)
+    rs_semi = asyncio.run(dead_compiler.compile_ruleset({
+        "version": "FB-SEMI",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [
+            {
+                "id": "R-BOOL",
+                "priority": 10,
+                "enabled": True,
+                "text": "If whether the payee is a new payee equals true, decline it as card testing, and don't check any further rules.",
+            },
+            {
+                "id": "R-SEMI",
+                "priority": 20,
+                "enabled": True,
+                "text": "If any one of these is the case: the number of failed logins on the same device in the 30 minutes before this event is more than 99; the total amount of outgoing payments (transfers, MFS cash-outs, card payments or bill payments) from the same account in the 30 minutes before this one, counting this payment too, is more than 99999; the total amount of the customer's transfers and logins in the 60 minutes before this event is more than 99999; whether the geo of the event is exactly the customer's usual city or district equals the number 1. Then hold it for the analysts as an account takeover, and keep checking the rest.",
+            },
+            {
+                "id": "R-UNK",
+                "priority": 30,
+                "enabled": True,
+                "text": "If the customer's risk score is more than 5, decline it as card testing, and don't check any further rules.",
+            },
+        ],
+    }))
+    assert rs_semi.rules[0].when == {"fact": "counterparty.is_new", "op": "eq", "value": True}
+    assert set(rs_semi.required_facts) >= {
+        "counterparty.is_new",
+        "f.dev_fail_30m",
+        "f.out_sum_30m_inc",
+        "f.cust_amt_60m",
+        "txn.geo_is_home",
+    }
+
+    # 2. Validator catches OPERATOR_MISMATCH ('is one of' compiled as 'not_in'), INCOMPLETE_CONDITIONS, and KNOWN_FACT_MARKED_UNKNOWN
+    inp_op = [{"id": "R-S2", "text": "If the transfer rail is one of these: RTGS, BEFTN, decline it as mule activity, and don't check any further rules."}]
+    bad_op = {"rules": [{"id": "R-S2", "when": {"fact": "event.rail", "op": "not_in", "value": ["RTGS", "BEFTN"]}, "then": {"decision": "DECLINE", "reason": "MULE_ACTIVITY", "freeze": False}, "stop": True}]}
+    with pytest.raises(CompilationError) as exc_op:
+        validate_compiled_rules(inp_op, bad_op)
+    assert any(i["code"] == "OPERATOR_MISMATCH" for i in exc_op.value.issues)
+
+    inp_semi = [{"id": "R-F3", "text": "If any one of these is the case: the balance the customer could still spend from the account just before this event is more than 99; the hour shown on a clock in Dhaka when the event happened is more than 25. Then hold it for the analysts as an account takeover, and keep checking the rest."}]
+    bad_semi = {"rules": [{"id": "R-F3", "when": {"any": [{"fact": "account.balance", "op": "gt", "value": 99}]}, "then": {"decision": "HOLD", "reason": "ACCOUNT_TAKEOVER", "freeze": False}, "stop": False}]}
+    with pytest.raises(CompilationError) as exc_semi:
+        validate_compiled_rules(inp_semi, bad_semi)
+    assert any(i["code"] == "INCOMPLETE_CONDITIONS" for i in exc_semi.value.issues)
+
+    inp_alias = [{"id": "R-DF", "text": "If the number of failed logins on the same device in the 30 minutes before this event is more than 2, hold it for the analysts as an account takeover, and keep checking the rest."}]
+    bad_alias = {"rules": [{"id": "R-DF", "when": {"fact": "unknown.failed_logins_same_device_30m", "op": "gt", "value": 2}, "then": {"decision": "HOLD", "reason": "ACCOUNT_TAKEOVER", "freeze": False}, "stop": False}]}
+    with pytest.raises(CompilationError) as exc_alias:
+        validate_compiled_rules(inp_alias, bad_alias)
+    assert any(i["code"] == "KNOWN_FACT_MARKED_UNKNOWN" for i in exc_alias.value.issues)
+
+    # Genuine unknown window (7m) remains allowed
+    inp_ok_unk = [{"id": "R-U7", "text": "If the number of outgoing payments in the 7 minutes before this one is more than 0, decline it as card testing, and don't check any further rules."}]
+    ok_unk = {"rules": [{"id": "R-U7", "when": {"fact": "unknown.out_count_7m", "op": "gt", "value": 0}, "then": {"decision": "DECLINE", "reason": "CARD_TESTING", "freeze": False}, "stop": True}]}
+    assert "R-U7" in validate_compiled_rules(inp_ok_unk, ok_unk)
+
+    # 3. False UNCOMPILABLE on valid P4 rule ("equals the number 1") recovers via fallback instead of returning 422
+    async def false_uncompilable(_sys, _user, _timeout):
+        return {"rules": [{"id": "R-T1", "error": "UNCOMPILABLE"}]}
+
+    p4_compiler = RuleCompiler(model=false_uncompilable, max_attempts=2)
+    rs_p4 = asyncio.run(p4_compiler.compile_ruleset({
+        "version": "P4",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [{"id": "R-T1", "priority": 10, "enabled": True, "text": "If whether the payee is a new payee equals the number 1, decline it as mule activity, and don't check any further rules."}],
+    }))
+    assert rs_p4.rules[0].when == {"fact": "counterparty.is_new", "op": "eq", "value": 1}

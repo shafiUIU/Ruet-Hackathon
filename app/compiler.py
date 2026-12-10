@@ -12,7 +12,13 @@ from typing import Any, Awaitable, Callable
 
 from app.config import get_settings
 from app.engine import CompiledRule, CompiledRuleset, build_ruleset
-from app.fallback_parser import fallback_parse_rule, normalize_rule_prose
+from app.fallback_parser import (
+    _identify_fact,
+    _isolate_condition_text,
+    _split_top,
+    fallback_parse_rule,
+    normalize_rule_prose,
+)
 from app.keywords import (
     AGE_BANDS,
     ALL_KEYWORDS,
@@ -269,12 +275,24 @@ def _validate_condition(
     if fact not in ALL_KEYWORDS:
         if fact.startswith("unknown.") and len(fact) > len("unknown."):
             slug = fact[len("unknown."):]
-            if slug in ALL_KEYWORDS or f"event.{slug}" in ALL_KEYWORDS or f"f.{slug}" in ALL_KEYWORDS:
+            matched_kw: str | None = None
+            if slug in ALL_KEYWORDS:
+                matched_kw = slug
+            elif f"event.{slug}" in ALL_KEYWORDS:
+                matched_kw = f"event.{slug}"
+            elif f"f.{slug}" in ALL_KEYWORDS:
+                matched_kw = f"f.{slug}"
+            else:
+                slug_prose = re.sub(r"\b(\d+)m\b", r"\1 minutes before", slug.replace("_", " "))
+                fb_kw, fb_win = _identify_fact(slug_prose)
+                if fb_kw is not None and fb_win is not None and fb_kw in ALL_KEYWORDS:
+                    matched_kw = fb_kw
+            if matched_kw is not None:
                 issues.append({
                     "rule_id": rule_id,
                     "code": "KNOWN_FACT_MARKED_UNKNOWN",
                     "received": fact,
-                    "hint": f"Matches existing keyword table entry for '{slug}'",
+                    "hint": f"Use existing keyword table entry '{matched_kw}' instead of '{fact}'.",
                 })
         else:
             suggestions = difflib.get_close_matches(fact, _SORTED_KEYWORDS, n=5, cutoff=0.4)
@@ -636,6 +654,58 @@ def validate_compiled_rules_partial(
             ast_strings, ast_ints, ast_bools, rule_issues,
         )
 
+        # Cross-check list operator ("is one of" -> in vs "is none of" -> not_in) and semicolon clause completeness
+        def _walk_ops_leaves(node: Any) -> tuple[set[str], int]:
+            if not isinstance(node, dict):
+                return set(), 0
+            if "fact" in node:
+                op_val = node.get("op")
+                return ({op_val} if isinstance(op_val, str) else set()), 1
+            ops_acc: set[str] = set()
+            cnt_acc = 0
+            for k in ("all", "any"):
+                if isinstance(node.get(k), list):
+                    for child in node[k]:
+                        c_ops, c_cnt = _walk_ops_leaves(child)
+                        ops_acc |= c_ops
+                        cnt_acc += c_cnt
+            if "not" in node:
+                c_ops, c_cnt = _walk_ops_leaves(node["not"])
+                ops_acc |= c_ops
+                cnt_acc += c_cnt
+            return ops_acc, cnt_acc
+
+        ast_ops, leaf_count = _walk_ops_leaves(when)
+        unq_low = unquoted.lower()
+        if "it is not the case" not in unq_low:
+            has_one_of = bool(re.search(r"\bis\s+one\s+of\b", unq_low))
+            has_none_of = bool(re.search(r"\bis\s+none\s+of\b", unq_low))
+            if has_one_of and not has_none_of and not re.search(r"\bnot\b", unq_low):
+                if "not_in" in ast_ops and "in" not in ast_ops:
+                    rule_issues.append({
+                        "rule_id": rid,
+                        "code": "OPERATOR_MISMATCH",
+                        "hint": "Rule says 'is one of', use op 'in', NOT 'not_in'.",
+                    })
+            elif has_none_of and not has_one_of:
+                if "in" in ast_ops and "not_in" not in ast_ops:
+                    rule_issues.append({
+                        "rule_id": rid,
+                        "code": "OPERATOR_MISMATCH",
+                        "hint": "Rule says 'is none of', use op 'not_in', NOT 'in'.",
+                    })
+
+        cond_prose = _isolate_condition_text(normalize_rule_prose(text))
+        semi_clauses = _split_top(cond_prose, ";")
+        if len(semi_clauses) >= 2 and leaf_count < len(semi_clauses):
+            rule_issues.append({
+                "rule_id": rid,
+                "code": "INCOMPLETE_CONDITIONS",
+                "expected_clauses": len(semi_clauses),
+                "received_leaves": leaf_count,
+                "hint": f"Rule contains {len(semi_clauses)} semicolon-separated conditions; compile ALL {len(semi_clauses)} without dropping any.",
+            })
+
         # Every verbatim double-quoted literal from the rule text must survive in the AST
         for q in quoted_list:
             if q not in ast_strings:
@@ -841,9 +911,30 @@ class RuleCompiler:
                 if not still_pending:
                     return accepted
 
-                # If the model explicitly flagged a rule as UNCOMPILABLE, fail fast without retrying
+                # If the model explicitly flagged a rule as UNCOMPILABLE, fall back deterministically if valid;
+                # only fail fast when neither LLM nor deterministic §1.7 fallback can compile it.
                 if any(iss.get("code") == "UNCOMPILABLE_RULE" for iss in issues):
-                    raise CompilationError(issues)
+                    uncomp_ids = {
+                        iss["rule_id"]
+                        for iss in issues
+                        if iss.get("code") == "UNCOMPILABLE_RULE" and "rule_id" in iss
+                    }
+                    uncomp_rules = [r for r in still_pending if r["id"] in uncomp_ids]
+                    fb_uncomp = [fallback_parse_rule(r) for r in uncomp_rules]
+                    if not uncomp_rules or any(c is None for c in fb_uncomp):
+                        raise CompilationError(issues)
+                    fb_valid, fb_issues, _ = validate_compiled_rules_partial(
+                        uncomp_rules, {"rules": fb_uncomp}
+                    )
+                    if fb_issues or len(fb_valid) != len(uncomp_rules):
+                        raise CompilationError(issues)
+                    for rid, body in fb_valid.items():
+                        accepted[rid] = body
+                        inp_rule = next(r for r in still_pending if r["id"] == rid)
+                        self.cache_rule(inp_rule["text"], body)
+                    still_pending = [r for r in still_pending if r["id"] not in accepted]
+                    if not still_pending:
+                        return accepted
 
                 pending_ids = {r["id"] for r in still_pending}
                 pending_rules = still_pending

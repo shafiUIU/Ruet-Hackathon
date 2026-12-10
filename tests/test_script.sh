@@ -36,8 +36,8 @@ h() { printf '\n\n==================== %s ====================\n' "$1"; }
 
 raw() { # label expect body
   local out txt
-  out=$(curl -s -m 8 -w '\n    -> HTTP %{http_code} in %{time_total}s' -X POST "$BASE/decide" \
-        -H 'Content-Type: application/json' --data-binary "$3")
+  out=$(printf '%s' "$3" | curl -s -m 8 -w '\n    -> HTTP %{http_code} in %{time_total}s' -X POST "$BASE/decide" \
+        -H 'Content-Type: application/json' --data-binary @-)
   txt=$'\n'"### $1"$'\n'"    EXPECT: $2"
   [ "$SHOW" = 1 ] && txt+=$'\n'"    BODY: $3"
   txt+=$'\n'"    GOT: $out"
@@ -254,6 +254,7 @@ t01() {
   start S-014 "$ACC_N0" "$RS_N0A" 5 "N0 seq1 SESSION_START" "$ACK"
   evt 22:40 "N0 seq2 failed login" "$ACK" LOGIN "$(x_login 113 D-ff02 false)"
   # wave order [4,3]: seq4 arrives first, seq3 ~50ms later. Both must be ACK, processed in seq order.
+  LAST[3]=$(printf '{"session_id":"%s","seq":3,"type":"LOGIN","ts":"%s","received_at":"%s"%s}' S-014 "$(hm 23:03)" "$(hm 23:03)" "$(x_login 113 D-ff02 false)")
   send "N0 seq4 SIM_SWAP (arrives FIRST - server must hold it for seq3)" "$ACK" S-014 4 SIM_SWAP 23:05 "$(x_sim 113)" &
   sleep 0.05
   send "N0 seq3 failed login (arrives second)" "$ACK" S-014 3 LOGIN 23:03 "$(x_login 113 D-ff02 false)" &
@@ -525,6 +526,7 @@ t05() {
   send "BILL_PAY from A-999"    '400 UNKNOWN_ACCOUNT' S-T05 2 BILL_PAY 22:40 "$(x_bill 1 100 | sed 's|A-1|A-999|')"
 
   echo; echo "--- after ALL the invalid events above, seq 2 must still be free"
+  LAST[2]="$VALID"; S=2
   raw "VALID seq2 transfer 1000" '200 APPROVE ["NONE"] matched=[] actions=[] bal=99000 facts={}' "$VALID"
   evt 22:41 "seq3 INTERNAL A-1->A-2 500 with memo:null and an unknown extra field (ignored)" '200 APPROVE bal=98500' TRANSFER "$(x_tr 1 500 A-2 null INTERNAL ',"memo":null,"zzz":123')"
   evt 22:42 "seq4 remittance +1 to A-2 (proves INTERNAL credit)" '200 APPROVE bal=100501' REMITTANCE_IN "$(x_rem 2 1)"
