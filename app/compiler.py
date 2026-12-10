@@ -689,7 +689,12 @@ class RuleCompiler:
             self._cache.clear()
         self._cache[text] = body
 
-    async def compile_ruleset(self, ruleset_raw: dict[str, Any]) -> CompiledRuleset:
+    async def compile_ruleset(
+        self,
+        ruleset_raw: dict[str, Any],
+        *,
+        budget_seconds: float | None = None,
+    ) -> CompiledRuleset:
         version = ruleset_raw["version"]
         default_dec = ruleset_raw["default"]["decision"]
         default_reason = ruleset_raw["default"]["reason"]
@@ -711,7 +716,7 @@ class RuleCompiler:
 
         if uncached_by_text:
             to_compile = list(uncached_by_text.values())
-            compiled_map = await self._compile_batch(to_compile)
+            compiled_map = await self._compile_batch(to_compile, budget_override=budget_seconds)
             for inp in to_compile:
                 self.cache_rule(inp["text"], compiled_map[inp["id"]])
 
@@ -732,9 +737,15 @@ class RuleCompiler:
 
         return build_ruleset(version, default_dec, default_reason, compiled_rules)
 
-    async def _compile_batch(self, rules: list[dict[str, Any]]) -> dict[str, _CachedRuleBody]:
+    async def _compile_batch(
+        self,
+        rules: list[dict[str, Any]],
+        *,
+        budget_override: float | None = None,
+    ) -> dict[str, _CachedRuleBody]:
         cfg = get_settings()
-        budget = self._budget if self._budget is not None else cfg.compile_budget_seconds
+        default_budget = self._budget if self._budget is not None else cfg.compile_budget_seconds
+        budget = min(default_budget, budget_override) if budget_override is not None else default_budget
         deadline = monotonic() + budget
 
         accepted: dict[str, _CachedRuleBody] = {}

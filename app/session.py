@@ -206,9 +206,11 @@ class NightSession:
         ev_type = ev["type"]
 
         if ev_type == "SESSION_START":
+            rem_budget = max(1.0, 7.2 - (monotonic() - entry.arrived_at))
             try:
                 self.active_ruleset = await self._compiler.compile_ruleset(
-                    ev["config"]["rules"]
+                    ev["config"]["rules"],
+                    budget_seconds=rem_budget,
                 )
             except CompilationError as exc:
                 logger.error(
@@ -222,8 +224,12 @@ class NightSession:
             return 200, _ack()
 
         if ev_type == "RULES_UPDATE":
+            rem_budget = max(1.0, 7.2 - (monotonic() - entry.arrived_at))
             try:
-                self.active_ruleset = await self._compiler.compile_ruleset(ev["rules"])
+                self.active_ruleset = await self._compiler.compile_ruleset(
+                    ev["rules"],
+                    budget_seconds=rem_budget,
+                )
             except CompilationError as exc:
                 logger.error(
                     "[session %s] RULES_UPDATE compilation failed: %s",
