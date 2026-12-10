@@ -37,12 +37,20 @@ _GROQ_EXCLUDED_SUBSTRINGS = (
 )
 
 GEMINI_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-3.5-flash",
+    "gemini-3.6-flash",
+    "gemini-3.7-flash",
+    "gemini-3.8-flash",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-flash-latest",
+    "gemini-flash-lite-latest",
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
     "gemini-2.0-flash",
     "gemini-2.0-flash-lite",
     "gemini-2.5-pro",
-    "gemini-1.5-flash",
 )
 
 _GEMINI_EXCLUDED_SUBSTRINGS = (
@@ -59,6 +67,11 @@ _GEMINI_EXCLUDED_SUBSTRINGS = (
     "vision",
     "gemma",
     "learnlm",
+    "transcribe",
+    "nano-banana",
+    "customtools",
+    "omni",
+    "gemini-4-",
 )
 
 
@@ -472,13 +485,19 @@ async def _call_gemini(
     timeout: float,
     connect_timeout: float,
 ) -> ProviderResult:
+    gen_cfg: dict[str, Any] = {
+        "temperature": 0,
+        "response_mime_type": "application/json",
+    }
+    # Disable thinking overhead on Gemini 2.5/3.x Flash models (flash-lite rejects thinkingBudget=0)
+    low = model.lower()
+    if "flash" in low and "lite" not in low and any(v in low for v in ("-3.", "-3-", "-2.5-")):
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+
     payload = {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-        "generationConfig": {
-            "temperature": 0,
-            "response_mime_type": "application/json",
-        },
+        "generationConfig": gen_cfg,
     }
     body = await _post_json(
         f"{base_url.rstrip('/')}/models/{model}:generateContent",
@@ -534,7 +553,7 @@ async def generate_json(
                 remaining,
                 cfg.llm_connect_timeout_seconds,
             )
-            for gem_model in candidates[:4]:
+            for gem_model in candidates[:6]:
                 pair = ("gemini", key_tag, gem_model)
                 if pair in tried_pairs:
                     continue
