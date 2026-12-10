@@ -231,10 +231,21 @@ ALL_KEYWORDS = FACT_KEYWORDS | frozenset(EVENT_FIELDS)
 
 
 def render_keyword_table() -> str:
-    lines = ["EVENT FIELDS (read from the current event; missing if absent or null):"]
-    lines += [f"- {k}: {v}" for k, v in EVENT_FIELDS.items()]
+    """Compact token-efficient keyword table for the LLM compiler prompt."""
+    lines = ["EVENT FIELDS (event.<path>; absent/null=missing):"]
+    lines += [f"{k}: {v}" for k, v in EVENT_FIELDS.items()]
     lines.append("\nBUILT-IN FACTS:")
-    lines += [f"- {k}: {v}" for k, v in BUILTINS.items()]
-    lines.append("\nFEATURES (computed from tonight's history; 'earlier' = already processed):")
-    lines += [f"- {f.name}: {describe_feature(f)}" for f in FEATURES.values()]
+    lines += [f"{k}: {v}" for k, v in BUILTINS.items()]
+    lines.append(
+        "\nFEATURES (OUT4=TRANSFER,MFS_CASHOUT,CARD_TXN,BILL_PAY; win_m=inclusive [t-W,t]; inc=Y means current event ALSO counts):"
+    )
+    lines.append("name|kind|types|key|win_m|inc|field|filter|empty")
+    for f in FEATURES.values():
+        t_str = "OUT4" if f.types == OUT4 else ",".join(f.types)
+        w_str = "" if f.window is None else str(f.window)
+        inc_str = "Y" if f.include_current else "N"
+        fld = f.field or ""
+        flt = f.filt_text or ""
+        emp = "0" if f.default == 0 else "missing"
+        lines.append(f"{f.name}|{f.kind}|{t_str}|{f.key}|{w_str}|{inc_str}|{fld}|{flt}|{emp}")
     return "\n".join(lines)

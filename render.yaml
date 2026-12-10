@@ -12,8 +12,12 @@ services:
       - key: GROQ_MODEL1
         value: openai/gpt-oss-120b
       - key: GROQ_MODEL2
-        value: llama-3.3-70b-versatile
+        value: openai/gpt-oss-20b
+      - key: GROQ_MODEL3
+        value: qwen/qwen3.8-27b
       - key: GROQ_REASONING_EFFORT
         value: low
       - key: GEMINI_API_KEY
         sync: false
+      - key: GEMINI_MODEL
+        value: auto

@@ -32,8 +32,9 @@ class Settings:
     groq_models: tuple[str, ...]
     groq_base_url: str
     groq_reasoning_effort: str
-    gemini_api_key: str
+    gemini_api_keys: tuple[str, ...]
     gemini_model: str
+    gemini_models: tuple[str, ...]
     gemini_base_url: str
     openai_api_key: str
     openai_model: str
@@ -58,9 +59,18 @@ def get_settings() -> Settings:
 
     g_models = tuple(m for m in (env("GROQ_MODEL1", ""), env("GROQ_MODEL2", ""), env("GROQ_MODEL3", "")) if m)
     if not g_models:
-        primary = env("GROQ_MODEL", "openai/gpt-oss-120b")
-        fallback = env("GROQ_FALLBACK_MODEL", "llama-3.3-70b-versatile")
+        primary = env("GROQ_MODEL", "auto")
+        fallback = env("GROQ_FALLBACK_MODEL", "")
         g_models = (primary, fallback) if fallback and fallback != primary else (primary,)
+
+    gem_keys = tuple(
+        k for k in (env("GEMINI_API_KEY1", ""), env("GEMINI_API_KEY2", ""), env("GEMINI_API_KEY3", "")) if k
+    )
+    if not gem_keys and env("GEMINI_API_KEY", ""):
+        gem_keys = (env("GEMINI_API_KEY", ""),)
+
+    gem_models_raw = env("GEMINI_MODELS", "")
+    gem_models = tuple(m.strip() for m in gem_models_raw.split(",") if m.strip())
 
     return Settings(
         provider_order=env("PROVIDER_ORDER", "groq,groq,gemini,openai,openrouter"),
@@ -68,8 +78,9 @@ def get_settings() -> Settings:
         groq_models=g_models,
         groq_base_url=env("GROQ_BASE_URL", "https://api.groq.com/openai/v1"),
         groq_reasoning_effort=env("GROQ_REASONING_EFFORT", "low"),
-        gemini_api_key=env("GEMINI_API_KEY", ""),
-        gemini_model=env("GEMINI_MODEL", "gemini-2.5-flash"),
+        gemini_api_keys=gem_keys,
+        gemini_model=env("GEMINI_MODEL", "auto"),
+        gemini_models=gem_models,
         gemini_base_url=env("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"),
         openai_api_key=env("OPENAI_API_KEY", ""),
         openai_model=env("OPENAI_MODEL", "gpt-4.1-mini"),

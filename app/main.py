@@ -1,6 +1,7 @@
 """Night Watch HTTP service exposing GET /health and POST /decide."""
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 import logging
 
@@ -9,7 +10,7 @@ from fastapi.responses import JSONResponse
 import httpx
 
 from app.compiler import RuleCompiler
-from app.llm import set_shared_client
+from app.llm import set_shared_client, warm_provider_models
 from app.session import SessionManager
 from app.validation import ApiError, parse_json_object, validate_event
 
@@ -28,9 +29,11 @@ def create_app(compiler: RuleCompiler | None = None) -> FastAPI:
         limits = httpx.Limits(max_connections=100, max_keepalive_connections=40)
         client = httpx.AsyncClient(limits=limits)
         set_shared_client(client)
+        warm_task = asyncio.create_task(warm_provider_models())
         try:
             yield
         finally:
+            warm_task.cancel()
             set_shared_client(None)
             await client.aclose()
 

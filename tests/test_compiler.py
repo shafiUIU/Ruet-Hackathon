@@ -321,3 +321,85 @@ def test_rules_update_422_keeps_previous_ruleset():
             assert r3.json()["matched_rules"] == ["R-INITIAL"]
 
     asyncio.run(run())
+
+
+def test_dynamic_gemini_model_discovery_and_failover(monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+    from threading import Thread
+    from app.config import get_settings
+    from app.llm import generate_json, get_gemini_selector
+
+    tried_models: list[str] = []
+
+    class FakeGemini(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            # /v1beta/models discovery endpoint
+            payload = {
+                "models": [
+                    {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                    {"name": "models/gemini-2.5-flash-tts", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-2.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-2.0-flash", "supportedGenerationMethods": ["generateContent"]},
+                ]
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):
+            length = int(self.headers["Content-Length"])
+            _ = self.rfile.read(length)
+            # path: /v1beta/models/<model>:generateContent
+            model = self.path.split("/models/")[-1].split(":")[0]
+            tried_models.append(model)
+            if model == "gemini-2.5-flash":
+                # Simulate rate limit on first model
+                self.send_response(429)
+                self.end_headers()
+                self.wfile.write(b'{"error":"rate_limited"}')
+                return
+            body = json.dumps({
+                "modelVersion": model,
+                "candidates": [{"content": {"parts": [{"text": '{"ok": true}'}]}}],
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeGemini)
+    t = Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        get_gemini_selector().reset()
+        monkeypatch.setenv("PROVIDER_ORDER", "gemini")
+        monkeypatch.setenv("GROQ_API_KEY", "")
+        monkeypatch.setenv("GROQ_API_KEY1", "")
+        monkeypatch.setenv("GROQ_API_KEY2", "")
+        monkeypatch.setenv("GEMINI_API_KEY", "fake-gem-key")
+        monkeypatch.setenv("GEMINI_MODEL", "auto")
+        monkeypatch.setenv("GEMINI_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1beta")
+        get_settings.cache_clear()
+
+        # Call 1: discovers models, skips tts/embedding, tries 2.5-flash (429) -> fails over to 2.5-flash-lite (200)
+        res1 = asyncio.run(generate_json("sys", "user", timeout=4.0))
+        assert res1 == {"ok": True}
+        assert tried_models == ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+
+        # Call 2: remembers 2.5-flash-lite is healthy & 2.5-flash is in cooldown -> goes straight to 2.5-flash-lite!
+        res2 = asyncio.run(generate_json("sys", "user", timeout=4.0))
+        assert res2 == {"ok": True}
+        assert tried_models == ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash-lite"]
+    finally:
+        server.shutdown()
+        get_gemini_selector().reset()
+        get_settings.cache_clear()
