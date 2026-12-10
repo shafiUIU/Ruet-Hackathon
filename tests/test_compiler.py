@@ -511,9 +511,9 @@ def test_nesting_depth_5_explicit_string_type_and_emergency_fallback():
         validate_compiled_rules(inp_str, bad_str)
     assert any(i["code"] == "EXPLICIT_STRING_TYPE_LOST" for i in exc.value.issues)
 
-    # 2. Nesting depth: 5 compound levels passes, 6 compound levels raises NESTING_TOO_DEEP
+    # 2. Nesting depth: strictly 5 AST levels (4 compound + leaf) passes, 6 AST levels raises NESTING_TOO_DEEP
     leaf = {"fact": "event.amount", "op": "eq", "value": 100}
-    lvl5 = {"all": [{"any": [{"not": {"all": [{"any": [leaf]}]}}]}]}
+    lvl5 = {"all": [{"any": [{"not": {"all": [leaf]}}]}]}
     lvl6 = {"not": lvl5}
     inp_nest = [{
         "id": "R-N",
@@ -555,3 +555,21 @@ def test_nesting_depth_5_explicit_string_type_and_emergency_fallback():
     assert set(rs.required_facts) == {
         "f.mins_since_sim_swap", "counterparty.is_new", "f.out_count_10m", "f.failed_logins_45m",
     }
+
+    # 4. Smart quotes (“...”), curly apostrophes (’), and NBSP (\u00a0) in fallback_parser
+    rs_smart = asyncio.run(compiler.compile_ruleset({
+        "version": "R-SMART",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [{
+            "id": "R-SQ",
+            "priority": 10,
+            "enabled": True,
+            "text": "If the customer’s memo contains any of these, ignoring case:\u00a0“জরুরি”, “Cash”, hold it for the analysts as a social engineering scam, and don’t check\u00a0any further rules.",
+        }],
+    }))
+    assert rs_smart.rules[0].when == {
+        "fact": "event.memo",
+        "op": "contains_any",
+        "value": ["জরুরি", "Cash"],
+    }
+    assert rs_smart.rules[0].stop is True

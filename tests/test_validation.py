@@ -61,6 +61,9 @@ def test_all_400_codes_and_seq_not_consumed():
             assert (r.status_code, r.json()) == (400, {"error": "MALFORMED_JSON"})
             r = await c.post("/decide", content=b'{"a":{"x":1,"x":2}}', headers={"content-type": "application/json"})
             assert (r.status_code, r.json()) == (400, {"error": "MALFORMED_JSON"})
+            # Lone UTF-16 surrogate (\ud800) must return 400 MALFORMED_JSON, never 500!
+            r = await c.post("/decide", content=b'{"memo":"\\ud800"}', headers={"content-type": "application/json"})
+            assert (r.status_code, r.json()) == (400, {"error": "MALFORMED_JSON"})
 
             # UNKNOWN_SESSION
             r = await c.post("/decide", json=_valid_transfer(sid="NO-SUCH"))
@@ -134,5 +137,10 @@ def test_all_400_codes_and_seq_not_consumed():
             r_dup = await c.post("/decide", json=dup_ev)
             assert r_dup.status_code == 200
             assert r_dup.json() == r_ok.json()
+
+            # Absent "memo" vs explicit "memo": null must NOT collapse — returns 409 PAYLOAD_MISMATCH!
+            explicit_null_memo = dict(_valid_transfer(seq=2), memo=None)
+            r_mismatch = await c.post("/decide", json=explicit_null_memo)
+            assert (r_mismatch.status_code, r_mismatch.json()) == (409, {"error": "PAYLOAD_MISMATCH"})
 
     asyncio.run(run())

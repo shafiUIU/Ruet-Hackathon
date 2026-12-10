@@ -12,7 +12,7 @@ from typing import Any, Awaitable, Callable
 
 from app.config import get_settings
 from app.engine import CompiledRule, CompiledRuleset, build_ruleset
-from app.fallback_parser import fallback_parse_rule
+from app.fallback_parser import fallback_parse_rule, normalize_rule_prose
 from app.keywords import (
     AGE_BANDS,
     ALL_KEYWORDS,
@@ -179,8 +179,9 @@ SYSTEM_PROMPT = _build_system_prompt()
 
 
 def _extract_quoted_literals(text: str) -> list[str]:
+    norm = normalize_rule_prose(text)
     out: list[str] = []
-    for m in _QUOTED_RE.finditer(text):
+    for m in _QUOTED_RE.finditer(norm):
         raw = m.group(1)
         val = raw.replace('\\"', '"').replace("\\\\", "\\")
         out.append(val)
@@ -188,7 +189,7 @@ def _extract_quoted_literals(text: str) -> list[str]:
 
 
 def _strip_quoted(text: str) -> str:
-    return _QUOTED_RE.sub('""', text)
+    return _QUOTED_RE.sub('""', normalize_rule_prose(text))
 
 
 def _validate_condition(
@@ -203,8 +204,8 @@ def _validate_condition(
     issues: list[dict[str, Any]],
     depth: int = 0,
 ) -> None:
-    # Rule Language §1.1: at most 5 levels of nesting (compound nodes at depth 0..4, leaves at <= 5)
-    if depth > 5:
+    # Rule Language §1.1: strictly at most 5 AST levels (levels 1..5 -> depth 0..4)
+    if depth >= 5:
         issues.append({"rule_id": rule_id, "code": "NESTING_TOO_DEEP"})
         return
     if not isinstance(node, dict):
@@ -213,9 +214,6 @@ def _validate_condition(
 
     keys = set(node.keys())
     if "all" in keys:
-        if depth >= 5:
-            issues.append({"rule_id": rule_id, "code": "NESTING_TOO_DEEP"})
-            return
         if keys != {"all"} or not isinstance(node["all"], list):
             issues.append({"rule_id": rule_id, "code": "INVALID_ALL_NODE"})
             return
@@ -230,9 +228,6 @@ def _validate_condition(
         return
 
     if "any" in keys:
-        if depth >= 5:
-            issues.append({"rule_id": rule_id, "code": "NESTING_TOO_DEEP"})
-            return
         if keys != {"any"} or not isinstance(node["any"], list):
             issues.append({"rule_id": rule_id, "code": "INVALID_ANY_NODE"})
             return
@@ -247,9 +242,6 @@ def _validate_condition(
         return
 
     if "not" in keys:
-        if depth >= 5:
-            issues.append({"rule_id": rule_id, "code": "NESTING_TOO_DEEP"})
-            return
         if keys != {"not"}:
             issues.append({"rule_id": rule_id, "code": "INVALID_NOT_NODE"})
             return
@@ -434,8 +426,8 @@ def _check_enum_value(
         })
 
 
-def _extract_outcome_signals(text: str) -> tuple[list[str], list[str], bool, bool, bool]:
-    """Inspect unquoted rule text for mandatory Rule Language §1.7 outcome phrases."""
+def _extract_outcome_signals(text: str) -> tuple[list[str], list[str], bool, bool, bool, bool]:
+    """Inspect normalized unquoted rule text for Rule Language §1.7 outcome phrases."""
     unquoted = _strip_quoted(text).lower()
     found_decisions = [
         d for d, pat in (
@@ -446,10 +438,13 @@ def _extract_outcome_signals(text: str) -> tuple[list[str], list[str], bool, boo
         if re.search(pat, unquoted)
     ]
     found_reasons = [code for phrase, code in REASON_PHRASES if phrase in unquoted]
-    has_freeze = bool(re.search(r"\bfreez(?:e|ing)\s+(?:the|their|this|that)\s+account\b", unquoted))
+    explicit_no_freeze = bool(re.search(r"\b(?:not|never|without|don't)\s+freez(?:e|es|ed|ing)\b", unquoted))
+    explicit_yes_freeze = not explicit_no_freeze and bool(
+        re.search(r"\bfreez(?:e|es|ed|ing)\b[^.;]{0,25}\baccount\b|\baccount\b[^.;]{0,20}\bfrozen\b", unquoted)
+    )
     wants_stop = bool(
         re.search(
-            r"(?:don['’]?t|do\s+not|never)\s+(?:check|evaluate)\s+(?:any\s+)?(?:further|more|other|later|remaining)\s+rules|no\s+(?:further|more|other)\s+rules",
+            r"(?:don't|do\s+not|never)\s+(?:check|evaluate)\s+(?:any\s+)?(?:further|more|other|later|remaining)\s+rules|no\s+(?:further|more|other)\s+rules",
             unquoted,
         )
     )
@@ -459,11 +454,11 @@ def _extract_outcome_signals(text: str) -> tuple[list[str], list[str], bool, boo
             unquoted,
         )
     )
-    return found_decisions, found_reasons, has_freeze, wants_stop, wants_cont
+    return found_decisions, found_reasons, explicit_yes_freeze, explicit_no_freeze, wants_stop, wants_cont
 
 
 def precheck_rule_texts(rules: list[dict[str, Any]]) -> None:
-    """Fast sanity check: reject empty/nonsense texts with zero outcome/action verbs while allowing paraphrasing."""
+    """Fast sanity check: reject only empty/garbled texts lacking any rule/outcome signal."""
     issues: list[dict[str, Any]] = []
     for r in rules:
         rid = r["id"]
@@ -472,7 +467,16 @@ def precheck_rule_texts(rules: list[dict[str, Any]]) -> None:
             issues.append({"rule_id": rid, "code": "EMPTY_RULE_TEXT"})
             continue
         unquoted = _strip_quoted(text)
-        if not _BROAD_ACTION_RE.search(unquoted):
+        found_decisions, found_reasons, _, _, wants_stop, wants_cont = _extract_outcome_signals(text)
+        has_cond_cue = bool(re.search(r"\b(?:if|when|whenever)\b", unquoted, re.I))
+        if (
+            not found_decisions
+            and not found_reasons
+            and not wants_stop
+            and not wants_cont
+            and not _BROAD_ACTION_RE.search(unquoted)
+            and not has_cond_cue
+        ):
             issues.append({"rule_id": rid, "code": "MISSING_OUTCOME_DECISION"})
     if issues:
         raise CompilationError(issues)
@@ -487,9 +491,28 @@ def _validate_outcome_against_text(
     stop: bool,
     issues: list[dict[str, Any]],
 ) -> None:
-    found_decisions, found_reasons, has_freeze, wants_stop, wants_cont = _extract_outcome_signals(text)
+    unquoted = _strip_quoted(text).lower()
+    (
+        found_decisions,
+        found_reasons,
+        explicit_yes_freeze,
+        explicit_no_freeze,
+        wants_stop,
+        wants_cont,
+    ) = _extract_outcome_signals(text)
 
-    # Cross-check whenever §1.7 outcome signals are explicitly present, without false-rejecting paraphrases
+    # Reject completely outcome-less text (e.g. "If glarp blorf nonsense without outcome")
+    if (
+        not found_decisions
+        and not found_reasons
+        and not wants_stop
+        and not wants_cont
+        and not _BROAD_ACTION_RE.search(unquoted)
+    ):
+        issues.append({"rule_id": rule_id, "code": "MISSING_OUTCOME_DECISION"})
+        return
+
+    # Cross-check whenever §1.7 outcome signals match cleanly, without blocking paraphrased valid rules
     if len(found_decisions) == 1 and decision != found_decisions[0]:
         issues.append({
             "rule_id": rule_id,
@@ -506,13 +529,11 @@ def _validate_outcome_against_text(
             "received": reason,
         })
 
-    if freeze != has_freeze:
-        issues.append({
-            "rule_id": rule_id,
-            "code": "FREEZE_MISMATCH",
-            "expected": has_freeze,
-            "received": freeze,
-        })
+    if explicit_yes_freeze and not freeze:
+        issues.append({"rule_id": rule_id, "code": "FREEZE_MISMATCH", "expected": True, "received": False})
+    elif freeze and (explicit_no_freeze or "freez" not in unquoted):
+        issues.append({"rule_id": rule_id, "code": "FREEZE_MISMATCH", "expected": False, "received": True})
+
     if freeze and decision != "DECLINE":
         issues.append({
             "rule_id": rule_id,
@@ -644,7 +665,7 @@ def validate_compiled_rules_partial(
                     "expected_bool": b,
                     "hint": f"Rule text explicitly says 'the boolean {m.group(1).lower()}' — emit JSON boolean.",
                 })
-        for m in _EXPLICIT_STR_RE.finditer(text):
+        for m in _EXPLICIT_STR_RE.finditer(normalize_rule_prose(text)):
             s_lit = m.group(1).replace('\\"', '"').replace("\\\\", "\\")
             if s_lit not in ast_strings:
                 rule_issues.append({

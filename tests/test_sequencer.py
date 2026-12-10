@@ -322,3 +322,62 @@ def test_ooo_rules_update_inflight_dup_and_declined_event_in_history():
             assert r4.json()["balance_after"] == 500
 
     asyncio.run(run())
+
+
+def test_stray_unlisted_fields_stripped_before_history_and_features():
+    async def model(_sys, _user, _t):
+        return {
+            "rules": [{
+                "id": "R-CLEAN",
+                "when": {
+                    "any": [
+                        {"fact": "f.cust_amt_60m", "op": "gt", "value": 0},
+                        {"fact": "f.dev_big_60m", "op": "gt", "value": 0},
+                        {"fact": "event.merchant.category", "op": "eq", "value": "GAMBLING"},
+                    ]
+                },
+                "then": {"decision": "DECLINE", "reason": "MULE_ACTIVITY", "freeze": False},
+                "stop": True,
+            }]
+        }
+
+    async def run():
+        app = create_app(compiler=RuleCompiler(model=model))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+            start = _session_start(
+                gap_ms=60000,  # also verifies gap_timeout_s cap
+                rules=[{
+                    "id": "R-CLEAN", "priority": 10, "enabled": True,
+                    "text": 'If customer sum > 0 or big device count > 0 or merchant category is "GAMBLING", decline it as mule activity, and don\'t check any further rules.',
+                }],
+            )
+            assert (await c.post("/decide", json=start)).status_code == 200
+            assert app.state.manager._sessions["S-1"].gap_timeout_s == 5.5
+
+            # seq 2: LOGIN carrying stray unlisted "amount": 99999 -> must NOT leak into f.cust_amt_60m!
+            await c.post("/decide", json={
+                "session_id": "S-1", "seq": 2, "type": "LOGIN",
+                "ts": _ts(10), "received_at": _ts(10),
+                "customer": _cust("C-1"), "device_id": "D-1", "geo": "Dhaka", "success": True,
+                "amount": 99999,
+            })
+
+            # seq 3: MFS_CASHOUT carrying stray unlisted "device_id": "D-1" -> must NOT leak into f.dev_big_60m!
+            await c.post("/decide", json={
+                "session_id": "S-1", "seq": 3, "type": "MFS_CASHOUT",
+                "ts": _ts(20), "received_at": _ts(20),
+                "customer": _cust("C-1"), "account_id": "A-1", "amount": 15000,
+                "agent_id": "AG-1", "geo": "Dhaka",
+                "device_id": "D-1",
+            })
+            # Top up balance first so seq 4 reaches rule engine? Wait: A-1 had 10000, so seq 3 was INSUFFICIENT_FUNDS, STILL in history!
+            # Even in history, seq 3's stray "device_id" was stripped!
+
+            # seq 4: TRANSFER carrying stray unlisted "merchant": {"category": "GAMBLING"} -> must NOT match!
+            tr4 = dict(_transfer("S-1", 4, amount=1000, offset_sec=30), merchant={"id": "M", "category": "GAMBLING", "country": "BD"})
+            r4 = await c.post("/decide", json=tr4)
+            assert r4.status_code == 200
+            assert r4.json()["decision"] == "APPROVE"
+            assert r4.json()["facts"] == {"f.cust_amt_60m": 0, "f.dev_big_60m": 0}
+
+    asyncio.run(run())

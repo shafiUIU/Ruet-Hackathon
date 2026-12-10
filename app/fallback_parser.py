@@ -64,14 +64,59 @@ _AGE_SYNONYMS = (
 )
 
 
+def normalize_rule_prose(text: str) -> str:
+    """Normalize smart quotes, curly apostrophes, and NBSP outside quoted literals.
+
+    Converts outer typographic quotes (“...”) to straight ASCII quotes ("...") while
+    preserving every character inside quoted literals 100% verbatim.
+    """
+    out: list[str] = []
+    quote_end: str | None = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote_end is not None:
+            if ch == "\\" and i + 1 < n:
+                out.append(ch)
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == quote_end:
+                out.append('"')
+                quote_end = None
+            elif quote_end == "\u201d" and ch == '"':
+                out.append('\\"')
+            else:
+                out.append(ch)
+        else:
+            if ch == '"':
+                out.append('"')
+                quote_end = '"'
+            elif ch == "\u201c":
+                out.append('"')
+                quote_end = "\u201d"
+            elif ch in ("\u2018", "\u2019", "\u02bc"):
+                out.append("'")
+            elif ch in ("\u00a0", "\u202f", "\u2009"):
+                out.append(" ")
+            elif ch in ("\u2013", "\u2014"):
+                out.append("-")
+            else:
+                out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _strip_quotes(text: str) -> str:
-    return _QUOTED_RE.sub('""', text)
+    return _QUOTED_RE.sub('""', normalize_rule_prose(text))
 
 
 def _extract_quotes(text: str) -> list[str]:
+    norm = normalize_rule_prose(text)
     return [
         m.group(1).replace('\\"', '"').replace("\\\\", "\\")
-        for m in _QUOTED_RE.finditer(text)
+        for m in _QUOTED_RE.finditer(norm)
     ]
 
 
@@ -469,7 +514,7 @@ def _extract_enum_values(fact: str, low: str) -> list[str]:
 
 
 def _parse_group(cond_text: str, depth: int = 0) -> dict[str, Any] | None:
-    if depth > 5:
+    if depth >= 5:
         return None
     s = cond_text.strip(" .,;")
     if not s:
@@ -589,10 +634,11 @@ def _split_top(text: str, conj: str) -> list[str]:
 
 def fallback_parse_rule(rule: dict[str, Any]) -> dict[str, Any] | None:
     """Attempt deterministic §1.7 compilation of one rule; returns compiled dict or None."""
-    text = rule.get("text")
+    raw_text = rule.get("text")
     rid = rule.get("id")
-    if not isinstance(text, str) or not isinstance(rid, str):
+    if not isinstance(raw_text, str) or not isinstance(rid, str):
         return None
+    text = normalize_rule_prose(raw_text)
     outcome = _parse_outcome(text)
     if outcome is None:
         return None

@@ -349,7 +349,12 @@ def _strict_json(text: str) -> Any:
     def _reject_const(_v: str) -> Any:
         raise ValueError("Non-finite JSON constant")
 
-    return json.loads(text, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_const)
+    data = json.loads(text, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_const)
+    try:
+        json.dumps(data, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("Lone UTF-16 surrogate in JSON") from exc
+    return data
 
 
 def parse_json_text(raw: str) -> Any:

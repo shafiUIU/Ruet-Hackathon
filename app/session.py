@@ -18,7 +18,7 @@ from app.engine import (
     format_explanation,
 )
 from app.keywords import MONEY, MONEY_IN
-from app.validation import ApiError, canonical_payload
+from app.validation import ApiError, canonical_payload, sanitize_event
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +71,8 @@ class NightSession:
     ) -> None:
         self.session_id = session_id
         self._compiler = compiler
-        self.gap_timeout_s = config["gap_timeout_ms"] / 1000.0
+        # Cap gap_timeout_s at 5.5s so adversarial huge values (e.g. 60000ms) never breach the 8s SLA
+        self.gap_timeout_s = min(config["gap_timeout_ms"] / 1000.0, 5.5)
         self.hold_capacity_per_hour: int = config["hold_capacity_per_hour"]
 
         self.balances: dict[str, int] = {
@@ -427,16 +428,18 @@ class SessionManager:
     async def handle_event(
         self, event: dict[str, Any], ts_dhaka: datetime
     ) -> tuple[int, dict[str, Any]]:
-        session_id: str = event["session_id"]
-        ev_type: str = event["type"]
+        # Strip received_at and all unlisted extra fields before storage, history, or evaluation
+        clean_event = sanitize_event(event)
+        session_id: str = clean_event["session_id"]
+        ev_type: str = clean_event["type"]
 
         session = self._sessions.get(session_id)
         if ev_type == "SESSION_START":
             if session is None:
                 self._maybe_evict()
-                session = NightSession(session_id, event["config"], self.compiler)
+                session = NightSession(session_id, clean_event["config"], self.compiler)
                 self._sessions[session_id] = session
         elif session is None:
             raise ApiError(400, "UNKNOWN_SESSION")
 
-        return await session.submit(event, ts_dhaka)
+        return await session.submit(clean_event, ts_dhaka)

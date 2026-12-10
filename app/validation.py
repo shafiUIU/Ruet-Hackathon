@@ -64,7 +64,10 @@ def parse_json_object(raw: bytes) -> dict[str, Any]:
             object_pairs_hook=_no_dup_pairs,
             parse_constant=_reject_constant,
         )
-    except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
+        # Reject lone UTF-16 surrogates (e.g. "\ud800") that json.loads accepts
+        # but UTF-8 response serialization cannot encode.
+        json.dumps(data, ensure_ascii=False).encode("utf-8")
+    except (UnicodeDecodeError, UnicodeEncodeError, ValueError, TypeError, RecursionError):
         raise ApiError(400, "MALFORMED_JSON") from None
 
     if not isinstance(data, dict):
@@ -369,12 +372,11 @@ def _canon_config(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def canonical_payload(event: dict[str, Any]) -> str:
-    """Canonical JSON representation for duplicate / PAYLOAD_MISMATCH comparison.
+def sanitize_event(event: dict[str, Any]) -> dict[str, Any]:
+    """Strip `received_at` and all unlisted extra fields from top-level and nested blocks (§7.2).
 
-    Projects only documented schema fields for the event type, ignoring `received_at`
-    and any unlisted extra fields (§7.2: 'Fields that are not listed in this document
-    may appear on any event. Ignore them.').
+    Preserves exact `"memo"` key presence (omitted vs `"memo": null`) so `PAYLOAD_MISMATCH`
+    keeps strict JSON parity while features and `event.<path>` never see stray unlisted fields.
     """
     ev_type = event["type"]
     content: dict[str, Any] = {
@@ -401,8 +403,18 @@ def canonical_payload(event: dict[str, Any]) -> str:
         elif k == "config":
             content[k] = _canon_config(event["config"])
         elif k == "memo":
-            content[k] = event.get("memo")
+            if "memo" in event:
+                content["memo"] = event["memo"]
         else:
             content[k] = event[k]
+    return content
 
-    return json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+def canonical_payload(event: dict[str, Any]) -> str:
+    """Canonical JSON representation for duplicate / PAYLOAD_MISMATCH comparison."""
+    return json.dumps(
+        sanitize_event(event),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
