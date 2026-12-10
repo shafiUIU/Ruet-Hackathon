@@ -286,8 +286,17 @@ def test_multi_rule_priority_tiebreak_stop_and_severity():
     res = evaluate_ruleset(rs, ev, dt, sec, 100000, [], set(), {})
     assert res.matched_rules == ["R-A", "R-B", "R-C"]
     assert res.decision == "DECLINE"
-    assert res.reason_codes == ["MULE_ACTIVITY", "ACCOUNT_TAKEOVER"]
+    # Clarification #2: only reasons from matched rules with the winning decision (DECLINE -> R-C only)
+    assert res.reason_codes == ["ACCOUNT_TAKEOVER"]
     assert res.should_freeze is True
     # facts includes txn.hour from enabled rule R-D even though R-C stopped evaluation!
     assert set(res.facts.keys()) == {"account.balance", "txn.hour"}
     assert res.facts["txn.hour"] == 23
+
+    # Multiple matched rules sharing the winning decision collect unique reasons in evaluation order
+    r_c1 = CompiledRule("R-C1", 15, {"fact": "event.amount", "op": "gte", "value": 1000}, "DECLINE", "MULE_ACTIVITY", False, False)
+    rs2 = build_ruleset("V-2", "APPROVE", "NONE", [r_b, r_c1, r_c])
+    res2 = evaluate_ruleset(rs2, ev, dt, sec, 100000, [], set(), {})
+    assert res2.matched_rules == ["R-B", "R-C1", "R-C"]
+    assert res2.decision == "DECLINE"
+    assert res2.reason_codes == ["MULE_ACTIVITY", "ACCOUNT_TAKEOVER"]

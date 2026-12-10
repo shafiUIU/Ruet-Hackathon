@@ -411,9 +411,14 @@ def sanitize_event(event: dict[str, Any]) -> dict[str, Any]:
 
 
 def canonical_payload(event: dict[str, Any]) -> str:
-    """Canonical JSON representation for duplicate / PAYLOAD_MISMATCH comparison."""
+    """Canonical JSON representation for duplicate / PAYLOAD_MISMATCH comparison.
+
+    Per organizer clarification #3: a duplicate has the exact same session_id, seq,
+    and payload, except that `received_at` may differ.
+    """
+    content = {k: v for k, v in event.items() if k != "received_at"}
     return json.dumps(
-        sanitize_event(event),
+        content,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,

@@ -113,12 +113,16 @@ class NightSession:
                     raise ApiError(400, "UNKNOWN_ACCOUNT")
 
     async def submit(
-        self, event: dict[str, Any], ts_dhaka: datetime
+        self,
+        event: dict[str, Any],
+        ts_dhaka: datetime,
+        *,
+        canonical: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         self._check_known_accounts(event)
 
         seq: int = event["seq"]
-        canon = canonical_payload(event)
+        canon = canonical if canonical is not None else canonical_payload(event)
 
         # 1. Duplicate or conflict against an already-processed seq
         existing = self.processed.get(seq)
@@ -428,7 +432,9 @@ class SessionManager:
     async def handle_event(
         self, event: dict[str, Any], ts_dhaka: datetime
     ) -> tuple[int, dict[str, Any]]:
-        # Strip received_at and all unlisted extra fields before storage, history, or evaluation
+        # Compute canonical payload from raw event (excluding only received_at per clarification #3),
+        # then sanitize unlisted extra fields before storage, history, or rule evaluation (§7.2).
+        canon = canonical_payload(event)
         clean_event = sanitize_event(event)
         session_id: str = clean_event["session_id"]
         ev_type: str = clean_event["type"]
@@ -442,4 +448,4 @@ class SessionManager:
         elif session is None:
             raise ApiError(400, "UNKNOWN_SESSION")
 
-        return await session.submit(clean_event, ts_dhaka)
+        return await session.submit(clean_event, ts_dhaka, canonical=canon)

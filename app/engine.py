@@ -430,9 +430,11 @@ def evaluate_ruleset(
     matched_ids = [r.id for r in matched]
     decision = max((r.decision for r in matched), key=lambda d: SEVERITY[d])
 
+    # Clarification #2: reason_codes contains reasons ONLY from matched rules
+    # whose decision equals the winning rule-engine decision.
     reasons: list[str] = []
     for r in matched:
-        if r.reason != "NONE" and r.reason not in reasons:
+        if r.decision == decision and r.reason != "NONE" and r.reason not in reasons:
             reasons.append(r.reason)
     reason_codes = reasons if reasons else ["NONE"]
 

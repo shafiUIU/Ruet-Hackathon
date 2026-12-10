@@ -132,14 +132,18 @@ def test_all_400_codes_and_seq_not_consumed():
             assert r_ok.status_code == 200
             assert r_ok.json()["balance_after"] == 4000
 
-            # Duplicate with a DIFFERENT unlisted extra field is still a valid duplicate (§7.2: ignore unlisted fields)
-            dup_ev = dict(_valid_transfer(seq=2), extra_unlisted_field={"a": 999}, another_extra="ignored")
+            # Clarification #3: exact same payload except differing received_at -> duplicate (returns cached 200)
+            dup_ev = dict(ok_ev, received_at="2026-12-10T22:05:59+06:00")
             r_dup = await c.post("/decide", json=dup_ev)
             assert r_dup.status_code == 200
             assert r_dup.json() == r_ok.json()
 
-            # Absent "memo" vs explicit "memo": null must NOT collapse — returns 409 PAYLOAD_MISMATCH!
-            explicit_null_memo = dict(_valid_transfer(seq=2), memo=None)
+            # Differing payload (even in an extra field, or absent "memo" vs "memo": null) -> 409 PAYLOAD_MISMATCH!
+            diff_extra = dict(ok_ev, extra_unlisted_field={"a": 999})
+            r_diff_extra = await c.post("/decide", json=diff_extra)
+            assert (r_diff_extra.status_code, r_diff_extra.json()) == (409, {"error": "PAYLOAD_MISMATCH"})
+
+            explicit_null_memo = dict(ok_ev, memo=None)
             r_mismatch = await c.post("/decide", json=explicit_null_memo)
             assert (r_mismatch.status_code, r_mismatch.json()) == (409, {"error": "PAYLOAD_MISMATCH"})
 
