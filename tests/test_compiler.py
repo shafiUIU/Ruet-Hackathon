@@ -95,6 +95,26 @@ def test_guardrails_allow_explicit_type_mismatch_and_unknown_fact():
     compiled = validate_compiled_rules(inp, out)
     assert compiled["R-TM"].decision == "HOLD"
 
+    # If the LLM wrongly "fixes" 'the number 1' into boolean true, guardrails MUST catch it!
+    wrong_bool = {
+        "rules": [
+            {
+                "id": "R-TM",
+                "when": {
+                    "all": [
+                        {"fact": "counterparty.is_new", "op": "eq", "value": True},
+                        {"fact": "unknown.risk_score", "op": "gt", "value": 80},
+                    ]
+                },
+                "then": {"decision": "HOLD", "reason": "NONE", "freeze": False},
+                "stop": False,
+            }
+        ]
+    }
+    with pytest.raises(CompilationError) as exc:
+        validate_compiled_rules(inp, wrong_bool)
+    assert any(i["code"] == "EXPLICIT_NUMBER_TYPE_LOST" for i in exc.value.issues)
+
 
 def test_repair_loop_and_cache_and_disabled_skip():
     prompts: list[str] = []

@@ -40,6 +40,8 @@ def create_app(compiler: RuleCompiler | None = None) -> FastAPI:
     app = FastAPI(title="Night Watch", lifespan=lifespan)
     app.state.manager = manager
 
+    @app.get("/")
+    @app.head("/")
     @app.get("/health")
     @app.head("/health")
     async def health() -> dict[str, str]:

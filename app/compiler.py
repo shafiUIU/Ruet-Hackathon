@@ -62,6 +62,8 @@ REASON_PHRASES = (
 _QUOTED_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
 _INT_RE = re.compile(r"(?<![A-Za-z0-9_])-?\d+(?![A-Za-z0-9_])")
 _UINT_RE = re.compile(r"(?<![A-Za-z0-9_])\d+(?![A-Za-z0-9_])")
+_EXPLICIT_NUM_RE = re.compile(r"\bthe\s+number\s+(-?\d+)\b", re.I)
+_EXPLICIT_BOOL_RE = re.compile(r"\bthe\s+boolean\s+(true|false)\b", re.I)
 _SORTED_KEYWORDS = sorted(ALL_KEYWORDS)
 
 
@@ -187,6 +189,8 @@ def _validate_condition(
     quoted_literals: set[str],
     text_ints: set[int],
     ast_strings: set[str],
+    ast_ints: set[int],
+    ast_bools: set[bool],
     issues: list[dict[str, Any]],
     depth: int = 0,
 ) -> None:
@@ -204,7 +208,8 @@ def _validate_condition(
             return
         for child in node["all"]:
             _validate_condition(
-                child, rule_id, text_unquoted_lower, quoted_literals, text_ints, ast_strings, issues, depth + 1
+                child, rule_id, text_unquoted_lower, quoted_literals, text_ints,
+                ast_strings, ast_ints, ast_bools, issues, depth + 1,
             )
         return
 
@@ -214,7 +219,8 @@ def _validate_condition(
             return
         for child in node["any"]:
             _validate_condition(
-                child, rule_id, text_unquoted_lower, quoted_literals, text_ints, ast_strings, issues, depth + 1
+                child, rule_id, text_unquoted_lower, quoted_literals, text_ints,
+                ast_strings, ast_ints, ast_bools, issues, depth + 1,
             )
         return
 
@@ -223,7 +229,8 @@ def _validate_condition(
             issues.append({"rule_id": rule_id, "code": "INVALID_NOT_NODE"})
             return
         _validate_condition(
-            node["not"], rule_id, text_unquoted_lower, quoted_literals, text_ints, ast_strings, issues, depth + 1
+            node["not"], rule_id, text_unquoted_lower, quoted_literals, text_ints,
+            ast_strings, ast_ints, ast_bools, issues, depth + 1,
         )
         return
 
@@ -291,6 +298,7 @@ def _validate_condition(
                 "received": val,
             })
             return
+        ast_ints.add(val)
         if val not in text_ints:
             issues.append({
                 "rule_id": rule_id,
@@ -314,14 +322,18 @@ def _validate_condition(
             if type(elem) is str:
                 ast_strings.add(elem)
                 _check_enum_value(fact, elem, rule_id, quoted_literals, issues)
-            elif type(elem) is int and elem not in text_ints:
-                issues.append({
-                    "rule_id": rule_id,
-                    "code": "UNGROUNDED_INTEGER",
-                    "fact": fact,
-                    "received": elem,
-                    "text_numbers": sorted(text_ints),
-                })
+            elif type(elem) is bool:
+                ast_bools.add(elem)
+            elif type(elem) is int:
+                ast_ints.add(elem)
+                if elem not in text_ints:
+                    issues.append({
+                        "rule_id": rule_id,
+                        "code": "UNGROUNDED_INTEGER",
+                        "fact": fact,
+                        "received": elem,
+                        "text_numbers": sorted(text_ints),
+                    })
         return
 
     if op == "contains_any":
@@ -357,7 +369,10 @@ def _validate_condition(
                 "hint": "Leaves compare a fact to a constant value, never another fact name. Use built-in facts like txn.geo_is_home.",
             })
         _check_enum_value(fact, val, rule_id, quoted_literals, issues)
+    elif type(val) is bool:
+        ast_bools.add(val)
     elif type(val) is int:
+        ast_ints.add(val)
         if val not in text_ints:
             issues.append({
                 "rule_id": rule_id,
@@ -540,9 +555,12 @@ def validate_compiled_rules_partial(
             int(m.group(0)) for m in _UINT_RE.finditer(unquoted)
         }
         ast_strings: set[str] = set()
+        ast_ints: set[int] = set()
+        ast_bools: set[bool] = set()
 
         _validate_condition(
-            when, rid, unquoted.lower(), quoted_set, text_ints, ast_strings, rule_issues
+            when, rid, unquoted.lower(), quoted_set, text_ints,
+            ast_strings, ast_ints, ast_bools, rule_issues,
         )
 
         # Every verbatim double-quoted literal from the rule text must survive in the AST
@@ -553,6 +571,26 @@ def validate_compiled_rules_partial(
                     "code": "MISSING_QUOTED_LITERAL",
                     "expected": q,
                     "hint": "Every double-quoted literal from the rule text must appear verbatim in 'when'.",
+                })
+
+        # Explicit type-mismatch phrases ("the number 1", "the boolean true") must preserve exact JSON type!
+        for m in _EXPLICIT_NUM_RE.finditer(unquoted):
+            n = int(m.group(1))
+            if n not in ast_ints:
+                rule_issues.append({
+                    "rule_id": rid,
+                    "code": "EXPLICIT_NUMBER_TYPE_LOST",
+                    "expected_int": n,
+                    "hint": f"Rule text explicitly says 'the number {n}' — emit JSON integer {n}, do NOT convert to boolean true/false or string!",
+                })
+        for m in _EXPLICIT_BOOL_RE.finditer(unquoted):
+            b = m.group(1).lower() == "true"
+            if b not in ast_bools:
+                rule_issues.append({
+                    "rule_id": rid,
+                    "code": "EXPLICIT_BOOL_TYPE_LOST",
+                    "expected_bool": b,
+                    "hint": f"Rule text explicitly says 'the boolean {m.group(1).lower()}' — emit JSON boolean.",
                 })
 
         if rule_issues:
