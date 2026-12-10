@@ -300,3 +300,15 @@ def test_multi_rule_priority_tiebreak_stop_and_severity():
     assert res2.matched_rules == ["R-B", "R-C1", "R-C"]
     assert res2.decision == "DECLINE"
     assert res2.reason_codes == ["MULE_ACTIVITY", "ACCOUNT_TAKEOVER"]
+
+    # Multiple winning-decision rules including NONE omit NONE; a lone NONE rule keeps ["NONE"]
+    r_c_none = CompiledRule("R-C0", 12, {"fact": "event.amount", "op": "gte", "value": 1000}, "DECLINE", "NONE", False, False)
+    rs3 = build_ruleset("V-3", "APPROVE", "NONE", [r_c_none, r_c])
+    res3 = evaluate_ruleset(rs3, ev, dt, sec, 100000, [], set(), {})
+    assert res3.matched_rules == ["R-C0", "R-C"]
+    assert res3.reason_codes == ["ACCOUNT_TAKEOVER"]
+
+    rs4 = build_ruleset("V-4", "APPROVE", "NONE", [r_b, r_c_none])
+    res4 = evaluate_ruleset(rs4, ev, dt, sec, 100000, [], set(), {})
+    assert res4.decision == "DECLINE"
+    assert res4.reason_codes == ["NONE"]
