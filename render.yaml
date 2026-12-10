@@ -6,18 +6,26 @@ services:
     healthCheckPath: /health
     envVars:
       - key: PROVIDER_ORDER
-        value: groq,groq,gemini
+        value: groq,groq,groq,gemini,gemini,gemini
       - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_API_KEY1
+        sync: false
+      - key: GROQ_API_KEY2
         sync: false
       - key: GROQ_MODEL1
         value: openai/gpt-oss-120b
       - key: GROQ_MODEL2
-        value: openai/gpt-oss-20b
+        value: llama-3.3-70b-versatile
       - key: GROQ_MODEL3
-        value: qwen/qwen3.8-27b
+        value: openai/gpt-oss-20b
       - key: GROQ_REASONING_EFFORT
         value: low
       - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY1
+        sync: false
+      - key: GEMINI_API_KEY2
         sync: false
       - key: GEMINI_MODEL
         value: auto

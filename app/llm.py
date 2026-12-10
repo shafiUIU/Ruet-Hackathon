@@ -1,6 +1,7 @@
 """Async LLM client with dynamic Groq & Gemini model discovery, cooldowns, and fallback chain."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -17,10 +18,10 @@ _shared_client: httpx.AsyncClient | None = None
 
 GROQ_FALLBACK_MODELS: tuple[str, ...] = (
     "openai/gpt-oss-120b",
-    "openai/gpt-oss-20b",
-    "qwen/qwen3.8-27b",
-    "qwen/qwen3-32b",
     "llama-3.3-70b-versatile",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3-32b",
+    "llama-3.1-8b-instant",
 )
 
 _GROQ_EXCLUDED_SUBSTRINGS = (
@@ -37,20 +38,14 @@ _GROQ_EXCLUDED_SUBSTRINGS = (
 )
 
 GEMINI_FALLBACK_MODELS: tuple[str, ...] = (
-    "gemini-3.5-flash",
-    "gemini-3.6-flash",
-    "gemini-3.7-flash",
-    "gemini-3.8-flash",
-    "gemini-3-flash-preview",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-flash-latest",
-    "gemini-flash-lite-latest",
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
+    "gemini-flash-latest",
     "gemini-2.0-flash",
     "gemini-2.0-flash-lite",
+    "gemini-3-flash-preview",
     "gemini-2.5-pro",
+    "gemini-flash-lite-latest",
 )
 
 _GEMINI_EXCLUDED_SUBSTRINGS = (
@@ -93,6 +88,11 @@ class ProviderResult(NamedTuple):
     text: str
     model: str
     provider: str
+
+
+def _key_tag(api_key: str) -> str:
+    """Collision-free short identifier (keys from the same vendor share long prefixes like AQ.Ab8RN6)."""
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
 
 
 def set_shared_client(client: httpx.AsyncClient | None) -> None:
@@ -189,7 +189,7 @@ class DynamicModelSelector:
     async def discover(
         self, base_url: str, api_key: str, *, timeout: float = 2.0, connect_timeout: float = 1.5
     ) -> list[str]:
-        cache_key = f"{base_url.rstrip('/')}|{api_key[:8]}"
+        cache_key = base_url.rstrip("/")
         now = time.monotonic()
         cached = self._discovered.get(cache_key)
         if cached is not None and now - cached[0] < self._discovery_ttl:
@@ -255,8 +255,8 @@ class DynamicModelSelector:
         *,
         preferred_first: str | None = None,
     ) -> list[str]:
-        key_tag = api_key[:8]
-        cache_key = f"{base_url.rstrip('/')}|{key_tag}"
+        key_tag = _key_tag(api_key)
+        cache_key = base_url.rstrip("/")
         now = time.monotonic()
         cached = self._discovered.get(cache_key)
         discovered: list[str] = []
@@ -385,19 +385,37 @@ def _provider_chain(settings: Settings) -> list[tuple[str, int]]:
         p.strip().lower() for p in settings.provider_order.split(",") if p.strip()
     ]
     supported = ("groq", "gemini", "openai", "openrouter")
+    key_counts = {
+        "groq": len(settings.groq_api_keys),
+        "gemini": len(settings.gemini_api_keys),
+        "openai": len(settings.openai_api_keys),
+        "openrouter": len(settings.openrouter_api_keys),
+    }
+
     chain: list[tuple[str, int]] = []
+    seen_slots: set[tuple[str, int]] = set()
     slots: dict[str, int] = {}
 
     for name in configured:
         if name not in supported:
             continue
         slot = slots.get(name, 0)
-        chain.append((name, slot))
+        pair = (name, slot)
+        if pair not in seen_slots:
+            chain.append(pair)
+            seen_slots.add(pair)
         slots[name] = slot + 1
 
+    # Ensure every configured key across every provider is included as extra fallback slots
     for name in supported:
-        if name not in slots:
-            chain.append((name, 0))
+        total_slots = max(key_counts[name], 1 if key_counts[name] > 0 else 0)
+        if name == "groq":
+            total_slots = max(total_slots, len(settings.groq_models) if settings.groq_api_keys else 0)
+        for slot in range(total_slots):
+            pair = (name, slot)
+            if pair not in seen_slots:
+                chain.append(pair)
+                seen_slots.add(pair)
     return chain
 
 
@@ -417,17 +435,15 @@ def _resolve_slot(
         key = settings.gemini_api_keys[slot % len(settings.gemini_api_keys)]
         return key, settings.gemini_model, settings.gemini_base_url
     if name == "openai":
-        if not settings.openai_api_key:
+        if not settings.openai_api_keys:
             return None
-        return settings.openai_api_key, settings.openai_model, settings.openai_base_url
+        key = settings.openai_api_keys[slot % len(settings.openai_api_keys)]
+        return key, settings.openai_model, settings.openai_base_url
     if name == "openrouter":
-        if not settings.openrouter_api_key:
+        if not settings.openrouter_api_keys:
             return None
-        return (
-            settings.openrouter_api_key,
-            settings.openrouter_model,
-            settings.openrouter_base_url,
-        )
+        key = settings.openrouter_api_keys[slot % len(settings.openrouter_api_keys)]
+        return key, settings.openrouter_model, settings.openrouter_base_url
     return None
 
 
@@ -555,7 +571,7 @@ async def generate_json(
             break
 
         api_key, model, base_url = resolved
-        key_tag = api_key[:8]
+        key_tag = _key_tag(api_key)
 
         if name == "gemini":
             configured_gem = (cfg.gemini_model,) + cfg.gemini_models
@@ -566,7 +582,7 @@ async def generate_json(
                 remaining,
                 cfg.llm_connect_timeout_seconds,
             )
-            for gem_model in candidates[:6]:
+            for gem_model in candidates[:3]:
                 pair = ("gemini", key_tag, gem_model)
                 if pair in tried_pairs:
                     continue
@@ -618,7 +634,7 @@ async def generate_json(
                 cfg.llm_connect_timeout_seconds,
                 preferred_first=model,
             )
-            for groq_model in candidates[:4]:
+            for groq_model in candidates[:2]:
                 pair = ("groq", key_tag, groq_model)
                 if pair in tried_pairs:
                     continue
