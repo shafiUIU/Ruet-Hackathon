@@ -21,3 +21,11 @@ services:
         sync: false
       - key: GEMINI_MODEL
         value: auto
+      - key: COMPILE_BUDGET_SECONDS
+        value: "6.8"
+      - key: LLM_ATTEMPT_TIMEOUT_SECONDS
+        value: "4.5"
+      - key: LLM_CONNECT_TIMEOUT_SECONDS
+        value: "2.0"
+      - key: MAX_SESSIONS
+        value: "2000"
