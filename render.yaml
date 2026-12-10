@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: night-watch-api
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PROVIDER_ORDER
+        value: groq,groq,gemini
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL1
+        value: openai/gpt-oss-120b
+      - key: GROQ_MODEL2
+        value: llama-3.3-70b-versatile
+      - key: GROQ_REASONING_EFFORT
+        value: low
+      - key: GEMINI_API_KEY
+        sync: false

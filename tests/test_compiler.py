@@ -1,0 +1,323 @@
+"""Tests for compiler guardrails, repair loop, text cache, disabled rules, and 422 semantics."""
+from __future__ import annotations
+
+import asyncio
+
+import httpx
+import pytest
+
+from app.compiler import CompilationError, RuleCompiler, validate_compiled_rules
+from app.main import create_app
+
+
+def test_guardrails_catch_typos_outcomes_quotes_and_numbers():
+    inp = [
+        {
+            "id": "R-1",
+            "text": (
+                'If the account has sent 2 or more outgoing payments in the 60 minutes before this one, '
+                'and the memo contains any of these, ignoring case: "জরুরি", "Cash", '
+                "then decline it as a social engineering scam, freeze the account, and don't check any further rules."
+            ),
+        }
+    ]
+
+    # Typo: f.out_count_60m instead of f.out_cnt_60m, missing Bangla quote, wrong stop
+    bad_out = {
+        "rules": [
+            {
+                "id": "R-1",
+                "when": {
+                    "all": [
+                        {"fact": "f.out_count_60m", "op": "gte", "value": 2},
+                        {"fact": "event.memo", "op": "contains_any", "value": ["cash"]},
+                    ]
+                },
+                "then": {"decision": "DECLINE", "reason": "SOCIAL_ENGINEERING_SCAM", "freeze": True},
+                "stop": False,
+            }
+        ]
+    }
+    with pytest.raises(CompilationError) as exc:
+        validate_compiled_rules(inp, bad_out)
+    codes = {i["code"] for i in exc.value.issues}
+    assert "INVALID_KEYWORD" in codes
+    assert "STOP_MISMATCH" in codes
+    assert "MISSING_QUOTED_LITERAL" in codes
+    kw_err = next(i for i in exc.value.issues if i["code"] == "INVALID_KEYWORD")
+    assert "f.out_cnt_60m" in kw_err["suggestions"]
+
+    # Fixed output passes cleanly!
+    good_out = {
+        "rules": [
+            {
+                "id": "R-1",
+                "when": {
+                    "all": [
+                        {"fact": "f.out_cnt_60m", "op": "gte", "value": 2},
+                        {"fact": "event.memo", "op": "contains_any", "value": ["জরুরি", "Cash"]},
+                    ]
+                },
+                "then": {"decision": "DECLINE", "reason": "SOCIAL_ENGINEERING_SCAM", "freeze": True},
+                "stop": True,
+            }
+        ]
+    }
+    compiled = validate_compiled_rules(inp, good_out)
+    assert "R-1" in compiled
+
+
+def test_guardrails_allow_explicit_type_mismatch_and_unknown_fact():
+    inp = [
+        {
+            "id": "R-TM",
+            "text": (
+                "If whether the payee is new equals the number 1, and the customer's risk score is more than 80, "
+                "hold it for the analysts with no fraud reason, and keep checking the rest."
+            ),
+        }
+    ]
+    out = {
+        "rules": [
+            {
+                "id": "R-TM",
+                "when": {
+                    "all": [
+                        {"fact": "counterparty.is_new", "op": "eq", "value": 1},
+                        {"fact": "unknown.risk_score", "op": "gt", "value": 80},
+                    ]
+                },
+                "then": {"decision": "HOLD", "reason": "NONE", "freeze": False},
+                "stop": False,
+            }
+        ]
+    }
+    compiled = validate_compiled_rules(inp, out)
+    assert compiled["R-TM"].decision == "HOLD"
+
+
+def test_repair_loop_and_cache_and_disabled_skip():
+    prompts: list[str] = []
+
+    async def flaky_model(_sys: str, user: str, _timeout: float) -> dict:
+        prompts.append(user)
+        if len(prompts) == 1:
+            # First attempt returns wrong keyword name
+            return {
+                "rules": [
+                    {
+                        "id": "R-1",
+                        "when": {"fact": "f.out_count_60m", "op": "gte", "value": 3},
+                        "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False},
+                        "stop": False,
+                    }
+                ]
+            }
+        # Repair attempt receives error feedback and fixes it
+        assert "RETRY VALIDATION FEEDBACK" in user
+        assert "f.out_cnt_60m" in user
+        return {
+            "rules": [
+                {
+                    "id": "R-1",
+                    "when": {"fact": "f.out_cnt_60m", "op": "gte", "value": 3},
+                    "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False},
+                    "stop": False,
+                }
+            ]
+        }
+
+    compiler = RuleCompiler(model=flaky_model)
+    ruleset = {
+        "version": "V-1",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [
+            {
+                "id": "R-1",
+                "priority": 10,
+                "enabled": True,
+                "text": "If the account sent 3 or more outgoing payments in the 60 minutes before this one, hold it as mule activity, and keep checking the rest.",
+            },
+            {
+                "id": "R-DISABLED",
+                "priority": 20,
+                "enabled": False,
+                "text": "Disabled rule text should never be sent to LLM.",
+            },
+        ],
+    }
+
+    rs1 = asyncio.run(compiler.compile_ruleset(ruleset))
+    assert len(prompts) == 2
+    assert len(rs1.rules) == 1
+    assert rs1.rules[0].id == "R-1"
+    assert rs1.required_facts == ("f.out_cnt_60m",)
+
+    # Second compile with same rule text hits cache -> 0 new LLM calls!
+    rs2 = asyncio.run(compiler.compile_ruleset(ruleset))
+    assert len(prompts) == 2
+    assert rs2.required_facts == ("f.out_cnt_60m",)
+
+
+def test_422_compilation_failed_semantics():
+    async def always_bad(_sys, _user, _timeout):
+        return {"rules": []}
+
+    async def run():
+        app = create_app(compiler=RuleCompiler(model=always_bad, max_attempts=1))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+            start = {
+                "session_id": "S-422",
+                "seq": 1,
+                "type": "SESSION_START",
+                "ts": "2026-12-10T22:00:00+06:00",
+                "received_at": "2026-12-10T22:00:00+06:00",
+                "config": {
+                    "night_start": "2026-12-10T22:00:00+06:00",
+                    "night_end": "2026-12-11T04:00:00+06:00",
+                    "hold_capacity_per_hour": 2,
+                    "gap_timeout_ms": 200,
+                    "accounts": [{"account_id": "A-1", "customer_id": "C-1", "balance": 5000}],
+                    "rules": {
+                        "version": "V-1",
+                        "default": {"decision": "HOLD", "reason": "MULE_ACTIVITY"},
+                        "rules": [{"id": "R-1", "priority": 10, "enabled": True, "text": "Some rule."}],
+                    },
+                },
+            }
+            r1 = await c.post("/decide", json=start)
+            assert (r1.status_code, r1.json()) == (422, {"error": "COMPILATION_FAILED"})
+
+            # Duplicate of failed SESSION_START returns the SAME 422
+            r1_dup = await c.post("/decide", json=start)
+            assert (r1_dup.status_code, r1_dup.json()) == (422, {"error": "COMPILATION_FAILED"})
+
+            # Night exists with default ruleset (HOLD / MULE_ACTIVITY) and seq 2 proceeds!
+            tr = {
+                "session_id": "S-422", "seq": 2, "type": "TRANSFER",
+                "ts": "2026-12-10T22:05:00+06:00", "received_at": "2026-12-10T22:05:00+06:00",
+                "customer": {"id": "C-1", "segment": "SALARIED", "age_band": "26-35", "account_age_days": 100, "last_active_days": 1, "avg_monthly_out": 10000, "home_geo": "Dhaka"},
+                "account_id": "A-1", "amount": 1000, "rail": "NPSB", "device_id": "D-1", "geo": "Dhaka",
+                "counterparty": {"account_id": "X-1", "bank": "B", "name": "N", "first_seen": None},
+            }
+            r2 = await c.post("/decide", json=tr)
+            assert r2.status_code == 200
+            assert r2.json()["decision"] == "HOLD"
+            assert r2.json()["reason_codes"] == ["MULE_ACTIVITY"]
+            assert r2.json()["balance_after"] == 4000
+
+    asyncio.run(run())
+
+
+def test_partial_repair_only_retries_broken_rule_and_catches_fact_as_value():
+    calls: list[str] = []
+
+    async def model(_sys: str, user: str, _timeout: float) -> dict:
+        calls.append(user)
+        if len(calls) == 1:
+            return {
+                "rules": [
+                    {
+                        "id": "R-GOOD",
+                        "when": {"fact": "event.amount", "op": "gte", "value": 5000},
+                        "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False},
+                        "stop": False,
+                    },
+                    {
+                        "id": "R-BAD",
+                        "when": {"fact": "event.geo", "op": "neq", "value": "event.customer.home_geo"},
+                        "then": {"decision": "DECLINE", "reason": "ACCOUNT_TAKEOVER", "freeze": False},
+                        "stop": True,
+                    },
+                ]
+            }
+        # Only R-BAD should be sent on retry; R-GOOD was already preserved!
+        assert "R-GOOD" not in user
+        assert "FACT_NAME_USED_AS_VALUE" in user
+        return {
+            "rules": [
+                {
+                    "id": "R-BAD",
+                    "when": {"fact": "txn.geo_is_home", "op": "eq", "value": False},
+                    "then": {"decision": "DECLINE", "reason": "ACCOUNT_TAKEOVER", "freeze": False},
+                    "stop": True,
+                }
+            ]
+        }
+
+    compiler = RuleCompiler(model=model)
+    rs = asyncio.run(
+        compiler.compile_ruleset({
+            "version": "V-P",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [
+                {"id": "R-GOOD", "priority": 10, "enabled": True, "text": "If the amount is 5000 Taka or more, hold it as mule activity, and keep checking the rest."},
+                {"id": "R-BAD", "priority": 20, "enabled": True, "text": "If the transaction is not from the customer's home city, decline it as an account takeover, and don't check any further rules."},
+            ],
+        })
+    )
+    assert len(calls) == 2
+    assert [r.id for r in rs.rules] == ["R-GOOD", "R-BAD"]
+    assert rs.required_facts == ("txn.geo_is_home",)
+
+
+def test_rules_update_422_keeps_previous_ruleset():
+    async def model(_sys: str, user: str, _timeout: float) -> dict:
+        if "R-INITIAL" in user:
+            return {
+                "rules": [
+                    {
+                        "id": "R-INITIAL",
+                        "when": {"fact": "event.amount", "op": "gte", "value": 500},
+                        "then": {"decision": "HOLD", "reason": "CARD_TESTING", "freeze": False},
+                        "stop": True,
+                    }
+                ]
+            }
+        return {"rules": []}  # fail RULES_UPDATE
+
+    async def run():
+        app = create_app(compiler=RuleCompiler(model=model, max_attempts=1))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+            start = {
+                "session_id": "S-KEEP", "seq": 1, "type": "SESSION_START",
+                "ts": "2026-12-10T22:00:00+06:00", "received_at": "2026-12-10T22:00:00+06:00",
+                "config": {
+                    "night_start": "2026-12-10T22:00:00+06:00", "night_end": "2026-12-11T04:00:00+06:00",
+                    "hold_capacity_per_hour": 5, "gap_timeout_ms": 200,
+                    "accounts": [{"account_id": "A-1", "customer_id": "C-1", "balance": 5000}],
+                    "rules": {
+                        "version": "V-1", "default": {"decision": "APPROVE", "reason": "NONE"},
+                        "rules": [{"id": "R-INITIAL", "priority": 10, "enabled": True, "text": "If amount is 500 or more, hold it as card testing, and don't check any further rules."}],
+                    },
+                },
+            }
+            assert (await c.post("/decide", json=start)).status_code == 200
+
+            upd = {
+                "session_id": "S-KEEP", "seq": 2, "type": "RULES_UPDATE",
+                "ts": "2026-12-10T22:01:00+06:00", "received_at": "2026-12-10T22:01:00+06:00",
+                "rules": {
+                    "version": "V-2", "default": {"decision": "APPROVE", "reason": "NONE"},
+                    "rules": [{"id": "R-BROKEN", "priority": 10, "enabled": True, "text": "Broken rule."}],
+                },
+            }
+            r_upd = await c.post("/decide", json=upd)
+            assert (r_upd.status_code, r_upd.json()) == (422, {"error": "COMPILATION_FAILED"})
+            # Duplicate of failed RULES_UPDATE returns same 422
+            assert (await c.post("/decide", json=upd)).status_code == 422
+
+            # seq 3 must still be evaluated under V-1 (R-INITIAL)!
+            tr = {
+                "session_id": "S-KEEP", "seq": 3, "type": "TRANSFER",
+                "ts": "2026-12-10T22:02:00+06:00", "received_at": "2026-12-10T22:02:00+06:00",
+                "customer": {"id": "C-1", "segment": "SALARIED", "age_band": "26-35", "account_age_days": 100, "last_active_days": 1, "avg_monthly_out": 10000, "home_geo": "Dhaka"},
+                "account_id": "A-1", "amount": 1000, "rail": "NPSB", "device_id": "D-1", "geo": "Dhaka",
+                "counterparty": {"account_id": "X-1", "bank": "B", "name": "N", "first_seen": None},
+            }
+            r3 = await c.post("/decide", json=tr)
+            assert r3.status_code == 200
+            assert r3.json()["decision"] == "HOLD"
+            assert r3.json()["matched_rules"] == ["R-INITIAL"]
+
+    asyncio.run(run())
