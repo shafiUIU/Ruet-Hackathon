@@ -343,6 +343,72 @@ def test_rules_update_422_keeps_previous_ruleset():
     asyncio.run(run())
 
 
+def test_nonsense_rule_fails_fast_422_and_preserves_previous_rules():
+    llm_calls = 0
+
+    async def model(_sys: str, user: str, _timeout: float) -> dict:
+        nonlocal llm_calls
+        llm_calls += 1
+        # Even if a model would hallucinate a rule for nonsense, precheck blocks it first!
+        return {
+            "rules": [
+                {
+                    "id": "R-ERR-1",
+                    "when": {"fact": "event.amount", "op": "gte", "value": 20000},
+                    "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False},
+                    "stop": True,
+                }
+            ]
+        }
+
+    async def run():
+        app = create_app(compiler=RuleCompiler(model=model))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+            start = {
+                "session_id": "S-NONSENSE", "seq": 1, "type": "SESSION_START",
+                "ts": "2026-12-10T22:00:00+06:00", "received_at": "2026-12-10T22:00:00+06:00",
+                "config": {
+                    "night_start": "2026-12-10T22:00:00+06:00", "night_end": "2026-12-11T04:00:00+06:00",
+                    "hold_capacity_per_hour": 5, "gap_timeout_ms": 200,
+                    "accounts": [{"account_id": "A-1", "customer_id": "C-1", "balance": 100000}],
+                    "rules": {
+                        "version": "V-1", "default": {"decision": "APPROVE", "reason": "NONE"},
+                        "rules": [{"id": "R-ERR-1", "priority": 10, "enabled": True, "text": "If the amount is 20000 Taka or more, hold it for the analysts as mule activity, and don't check any further rules."}],
+                    },
+                },
+            }
+            assert (await c.post("/decide", json=start)).status_code == 200
+            assert llm_calls == 1
+
+            # Nonsense rule without outcome MUST return 422 immediately without overwriting R-ERR-1
+            bad_upd = {
+                "session_id": "S-NONSENSE", "seq": 2, "type": "RULES_UPDATE",
+                "ts": "2026-12-10T22:01:00+06:00", "received_at": "2026-12-10T22:01:00+06:00",
+                "rules": {
+                    "version": "V-BAD", "default": {"decision": "APPROVE", "reason": "NONE"},
+                    "rules": [{"id": "R-BAD", "priority": 10, "enabled": True, "text": "glarp blorf nonsense without outcome"}],
+                },
+            }
+            r_bad = await c.post("/decide", json=bad_upd)
+            assert (r_bad.status_code, r_bad.json()) == (422, {"error": "COMPILATION_FAILED"})
+            assert llm_calls == 1  # precheck rejected it before calling LLM!
+
+            # Previous R-ERR-1 stays active -> 25000 Taka transfer gets HOLD!
+            tr = {
+                "session_id": "S-NONSENSE", "seq": 3, "type": "TRANSFER",
+                "ts": "2026-12-10T22:02:00+06:00", "received_at": "2026-12-10T22:02:00+06:00",
+                "customer": {"id": "C-1", "segment": "SALARIED", "age_band": "26-35", "account_age_days": 100, "last_active_days": 1, "avg_monthly_out": 10000, "home_geo": "Dhaka"},
+                "account_id": "A-1", "amount": 25000, "rail": "NPSB", "device_id": "D-1", "geo": "Dhaka",
+                "counterparty": {"account_id": "X-1", "bank": "B", "name": "N", "first_seen": None},
+            }
+            r3 = await c.post("/decide", json=tr)
+            assert r3.status_code == 200
+            assert r3.json()["decision"] == "HOLD"
+            assert r3.json()["matched_rules"] == ["R-ERR-1"]
+
+    asyncio.run(run())
+
+
 def test_dynamic_gemini_model_discovery_and_failover(monkeypatch):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import json

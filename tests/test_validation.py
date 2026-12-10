@@ -52,10 +52,14 @@ def test_all_400_codes_and_seq_not_consumed():
     async def run():
         app = create_app(compiler=RuleCompiler(model=lambda *_: asyncio.sleep(0)))
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
-            # MALFORMED_JSON
+            # MALFORMED_JSON (syntax error, non-object, NaN, duplicate keys top-level & nested)
             r = await c.post("/decide", content=b"{bad", headers={"content-type": "application/json"})
             assert (r.status_code, r.json()) == (400, {"error": "MALFORMED_JSON"})
             r = await c.post("/decide", content=b"[1,2,3]", headers={"content-type": "application/json"})
+            assert (r.status_code, r.json()) == (400, {"error": "MALFORMED_JSON"})
+            r = await c.post("/decide", content=b'{"session_id":"S-V","session_id":"S-V","seq":2}', headers={"content-type": "application/json"})
+            assert (r.status_code, r.json()) == (400, {"error": "MALFORMED_JSON"})
+            r = await c.post("/decide", content=b'{"a":{"x":1,"x":2}}', headers={"content-type": "application/json"})
             assert (r.status_code, r.json()) == (400, {"error": "MALFORMED_JSON"})
 
             # UNKNOWN_SESSION

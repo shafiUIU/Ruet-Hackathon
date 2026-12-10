@@ -151,6 +151,7 @@ WATCH OUT FOR SIMILAR FEATURE NAMES & CURRENT-EVENT INCLUSION:
     - All 6 features where current event ALSO counts: f.agents_90m, f.card_max_120m, f.cp_senders_30m, f.out_sum_30m_inc, f.senders_15m, f.senders_to_cp_60m.
 - "it's a transfer to a payee they have never paid before" -> {{"fact": "counterparty.is_new", "op": "eq", "value": true}} (no extra event.type needed since counterparty.is_new only applies to transfers).
 - UNKNOWN / UNDEFINED CONCEPTS: A rule may deliberately reference something NOT defined in the table (e.g. a risk score, or a window length not in the table). ONLY when NO row in the table matches that exact definition + window + key + inclusion rule, use "fact": "unknown.<short_slug>". NEVER guess a wrong window or invent a non-unknown keyword!
+- UNCOMPILABLE / NONSENSE RULES: If a rule text is garbled, nonsensical, or missing a clear condition or outcome (decision + reason + stop/continue), NEVER invent or hallucinate a rule; instead emit {{"id": "<id>", "error": "UNCOMPILABLE"}} for that rule.
 
 {table}
 
@@ -206,6 +207,9 @@ def _validate_condition(
         if keys != {"all"} or not isinstance(node["all"], list):
             issues.append({"rule_id": rule_id, "code": "INVALID_ALL_NODE"})
             return
+        if not node["all"] and "empty" not in text_unquoted_lower:
+            issues.append({"rule_id": rule_id, "code": "UNGROUNDED_EMPTY_GROUP", "op": "all"})
+            return
         for child in node["all"]:
             _validate_condition(
                 child, rule_id, text_unquoted_lower, quoted_literals, text_ints,
@@ -216,6 +220,9 @@ def _validate_condition(
     if "any" in keys:
         if keys != {"any"} or not isinstance(node["any"], list):
             issues.append({"rule_id": rule_id, "code": "INVALID_ANY_NODE"})
+            return
+        if not node["any"] and "empty" not in text_unquoted_lower:
+            issues.append({"rule_id": rule_id, "code": "UNGROUNDED_EMPTY_GROUP", "op": "any"})
             return
         for child in node["any"]:
             _validate_condition(
@@ -409,6 +416,54 @@ def _check_enum_value(
         })
 
 
+def _extract_outcome_signals(text: str) -> tuple[list[str], list[str], bool, bool, bool]:
+    """Inspect unquoted rule text for mandatory Rule Language §1.7 outcome phrases."""
+    unquoted = _strip_quoted(text).lower()
+    found_decisions = [
+        d for d, pat in (
+            ("APPROVE", r"\bapprov(?:e|ed|es|ing)\b"),
+            ("HOLD", r"\bhold(?:s|ing)?\b"),
+            ("DECLINE", r"\bdeclin(?:e|ed|es|ing)\b"),
+        )
+        if re.search(pat, unquoted)
+    ]
+    found_reasons = [code for phrase, code in REASON_PHRASES if phrase in unquoted]
+    has_freeze = bool(re.search(r"\bfreez(?:e|ing)\s+(?:the|their|this|that)\s+account\b", unquoted))
+    wants_stop = bool(
+        re.search(
+            r"(?:don['’]?t|do\s+not|never)\s+(?:check|evaluate)\s+(?:any\s+)?(?:further|more|other|later|remaining)\s+rules|no\s+(?:further|more|other)\s+rules",
+            unquoted,
+        )
+    )
+    wants_cont = bool(
+        re.search(
+            r"(?:keep|continue)\s+(?:checking|evaluating)\s+(?:the\s+rest|further|other|more|remaining|the\s+other|the\s+remaining|later)",
+            unquoted,
+        )
+    )
+    return found_decisions, found_reasons, has_freeze, wants_stop, wants_cont
+
+
+def precheck_rule_texts(rules: list[dict[str, Any]]) -> None:
+    """Reject rules that lack mandatory §1.7 outcome phrases (decision, reason, stop/continue)."""
+    issues: list[dict[str, Any]] = []
+    for r in rules:
+        rid = r["id"]
+        text = r["text"]
+        if not isinstance(text, str) or not text.strip():
+            issues.append({"rule_id": rid, "code": "EMPTY_RULE_TEXT"})
+            continue
+        found_decisions, found_reasons, _, wants_stop, wants_cont = _extract_outcome_signals(text)
+        if not found_decisions:
+            issues.append({"rule_id": rid, "code": "MISSING_OUTCOME_DECISION"})
+        if not found_reasons:
+            issues.append({"rule_id": rid, "code": "MISSING_OUTCOME_REASON"})
+        if not wants_stop and not wants_cont:
+            issues.append({"rule_id": rid, "code": "MISSING_OUTCOME_STOP"})
+    if issues:
+        raise CompilationError(issues)
+
+
 def _validate_outcome_against_text(
     rule_id: str,
     text: str,
@@ -418,18 +473,11 @@ def _validate_outcome_against_text(
     stop: bool,
     issues: list[dict[str, Any]],
 ) -> None:
-    unquoted = _strip_quoted(text).lower()
+    found_decisions, found_reasons, has_freeze, wants_stop, wants_cont = _extract_outcome_signals(text)
 
-    # Decision check (approve / hold / decline)
-    found_decisions = [
-        d for d, pat in (
-            ("APPROVE", r"\bapprov(?:e|ing)\b"),
-            ("HOLD", r"\bhold(?:ing)?\b"),
-            ("DECLINE", r"\bdeclin(?:e|ing)\b"),
-        )
-        if re.search(pat, unquoted)
-    ]
-    if len(found_decisions) == 1 and decision != found_decisions[0]:
+    if not found_decisions:
+        issues.append({"rule_id": rule_id, "code": "MISSING_OUTCOME_DECISION"})
+    elif len(found_decisions) == 1 and decision != found_decisions[0]:
         issues.append({
             "rule_id": rule_id,
             "code": "DECISION_MISMATCH",
@@ -437,9 +485,9 @@ def _validate_outcome_against_text(
             "received": decision,
         })
 
-    # Reason check
-    found_reasons = [code for phrase, code in REASON_PHRASES if phrase in unquoted]
-    if len(found_reasons) == 1 and reason != found_reasons[0]:
+    if not found_reasons:
+        issues.append({"rule_id": rule_id, "code": "MISSING_OUTCOME_REASON"})
+    elif len(found_reasons) == 1 and reason != found_reasons[0]:
         issues.append({
             "rule_id": rule_id,
             "code": "REASON_MISMATCH",
@@ -447,8 +495,6 @@ def _validate_outcome_against_text(
             "received": reason,
         })
 
-    # Freeze check
-    has_freeze = bool(re.search(r"\bfreez(?:e|ing)\s+(?:the|their|this|that)\s+account\b", unquoted))
     if freeze != has_freeze:
         issues.append({
             "rule_id": rule_id,
@@ -463,17 +509,9 @@ def _validate_outcome_against_text(
             "decision": decision,
         })
 
-    # Stop check
-    wants_stop = bool(
-        re.search(
-            r"(?:don['’]?t|do\s+not|never)\s+(?:check|evaluate)\s+(?:any\s+)?(?:further|more)\s+rules|no\s+further\s+rules",
-            unquoted,
-        )
-    )
-    wants_cont = bool(
-        re.search(r"keep\s+(?:checking|evaluating)\s+(?:the\s+rest|further|other|more|remaining)", unquoted)
-    )
-    if wants_stop and not wants_cont and stop is not True:
+    if not wants_stop and not wants_cont:
+        issues.append({"rule_id": rule_id, "code": "MISSING_OUTCOME_STOP"})
+    elif wants_stop and not wants_cont and stop is not True:
         issues.append({"rule_id": rule_id, "code": "STOP_MISMATCH", "expected": True, "received": stop})
     elif wants_cont and not wants_stop and stop is not False:
         issues.append({"rule_id": rule_id, "code": "STOP_MISMATCH", "expected": False, "received": stop})
@@ -519,6 +557,11 @@ def validate_compiled_rules_partial(
 
         out = by_id[rid]
         rule_issues: list[dict[str, Any]] = []
+
+        if out.get("error") == "UNCOMPILABLE":
+            rule_issues.append({"rule_id": rid, "code": "UNCOMPILABLE_RULE"})
+            issues.extend(rule_issues)
+            continue
 
         then = out.get("then")
         if not isinstance(then, dict):
@@ -656,6 +699,9 @@ class RuleCompiler:
         if not enabled_rules:
             return build_ruleset(version, default_dec, default_reason, [])
 
+        # Fail fast with 422 COMPILATION_FAILED if any enabled rule lacks mandatory §1.7 outcome phrases
+        precheck_rule_texts(enabled_rules)
+
         # Deduplicate uncached texts so identical rule texts are compiled once.
         uncached_by_text: dict[str, dict[str, Any]] = {}
         for r in enabled_rules:
@@ -744,6 +790,10 @@ class RuleCompiler:
                 still_pending = [r for r in pending_rules if r["id"] not in accepted]
                 if not still_pending:
                     return accepted
+
+                # If the model explicitly flagged a rule as UNCOMPILABLE, fail fast without retrying
+                if any(iss.get("code") == "UNCOMPILABLE_RULE" for iss in issues):
+                    raise CompilationError(issues)
 
                 pending_ids = {r["id"] for r in still_pending}
                 pending_rules = still_pending

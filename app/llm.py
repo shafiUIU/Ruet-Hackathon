@@ -338,10 +338,18 @@ async def warm_provider_models(settings: Settings | None = None) -> None:
 
 
 def _strict_json(text: str) -> Any:
+    def _no_dup_pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in items:
+            if k in out:
+                raise ValueError("Duplicate JSON key")
+            out[k] = v
+        return out
+
     def _reject_const(_v: str) -> Any:
         raise ValueError("Non-finite JSON constant")
 
-    return json.loads(text, parse_constant=_reject_const)
+    return json.loads(text, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_const)
 
 
 def parse_json_text(raw: str) -> Any:

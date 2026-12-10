@@ -44,13 +44,25 @@ class ApiError(Exception):
 
 
 def parse_json_object(raw: bytes) -> dict[str, Any]:
-    """Parse raw bytes as a JSON object; reject non-finite numbers and non-objects."""
+    """Parse raw bytes as a JSON object; reject duplicate keys, non-finite numbers, and non-objects."""
+    def _no_dup_pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in items:
+            if k in out:
+                raise ValueError(f"Duplicate JSON key: {k}")
+            out[k] = v
+        return out
+
     def _reject_constant(_val: str) -> Any:
         raise ValueError("Non-finite JSON constant")
 
     try:
         text = raw.decode("utf-8")
-        data = json.loads(text, parse_constant=_reject_constant)
+        data = json.loads(
+            text,
+            object_pairs_hook=_no_dup_pairs,
+            parse_constant=_reject_constant,
+        )
     except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
         raise ApiError(400, "MALFORMED_JSON") from None
 
